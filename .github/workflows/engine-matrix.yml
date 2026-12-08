@@ -1,0 +1,46 @@
+name: Engine matrix (Linux)
+
+# Manual, or on PRs that touch engine code. Not on every push.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/utils/containerRuntime.js
+      - src/utils/containerUser.js
+      - src/utils/containerLaunch.js
+      - src/utils/images.js
+      - src/utils/engineResources.js
+      - src/utils/fileMounts.js
+      - src/utils/hostInfo.js
+      - image_mapping.json
+      - .github/workflows/engine-matrix.yml
+      - .github/engine-setup.sh
+      - tests/smoke/engine-smoke.js
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [docker-rootful, docker-rootless, podman-rootful, podman-rootless]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "16"
+      # Only what the engine modules need, not the Electron app.
+      - name: Install engine dependencies
+        run: |
+          npm install --prefix "$RUNNER_TEMP/deps" --no-audit --no-fund dockerode@3 slash@3
+          echo "NODE_PATH=$RUNNER_TEMP/deps/node_modules" >> "$GITHUB_ENV"
+      - name: Set up ${{ matrix.engine }}
+        run: bash .github/engine-setup.sh ${{ matrix.engine }}
+      - name: Smoke test
+        run: node tests/smoke/engine-smoke.js
+        env:
+          EXPECT: ${{ matrix.engine }}
