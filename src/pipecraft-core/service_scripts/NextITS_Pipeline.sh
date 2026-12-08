@@ -16,7 +16,7 @@ ls -la
 #######################################################################
 ## Chimera handling
 ## The app writes chimera_methods and the final chimera_db path into
-## /scripts/NextFlowConfig.json (read-only here). The chimera_db environment
+## /workflow_configs/NextFlowConfig.json (read-only here). The chimera_db environment
 ## variable is the selected file. A FASTA is converted to /dbcache/db.udb
 ## before Nextflow reads the params file.
 #######################################################################
@@ -44,7 +44,7 @@ if [ -n "$source_db" ] && [ "$source_db" != "undefined" ]; then
   fi
 fi
 
-echo "# final config:"; cat /scripts/NextFlowConfig.json
+echo "# final config:"; cat /workflow_configs/NextFlowConfig.json
 
 ## Run Step-1 for all sequencing runs
 find /Input/ -mindepth 1 -maxdepth 1 -type d \
@@ -66,7 +66,7 @@ stdbuf -oL -eL \
   nextflow run /opt/pipelines/NextITS/main.nf \
   -resume \
   --storagemode "copy" \
-  -params-file /scripts/NextFlowConfig.json \
+  -params-file /workflow_configs/NextFlowConfig.json \
   --step "Step2" \
   --data_path  /Input/Step1_Results \
   --outdir     /Input/Step2_Results \
