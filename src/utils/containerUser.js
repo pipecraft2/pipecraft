@@ -122,7 +122,7 @@ async function probeContainerUser({
   runtime,
   platform = process.platform,
   ids = { uid: require("./hostInfo").uid, gid: require("./hostInfo").gid },
-  prepareBinds = (binds) => require("./containerRuntime").prepareBindMounts(binds),
+  prepareBinds = (binds) => require("./containerLaunch").prepareBindMounts(binds),
   baseDir = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "pipecraft"),
   timeoutMs = PROBE_TIMEOUT_MS,
 } = {}) {

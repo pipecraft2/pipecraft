@@ -1230,94 +1230,6 @@ function identifyEngineFromVersion(versionInfo) {
   return "docker";
 }
 
-// True when the last ":..." part of a bind is options (ro/rw/Z), not a path.
-function lastSegmentIsMountOptions(segment) {
-  if (!segment) {
-    return false;
-  }
-  if (segment.startsWith("/") || segment.startsWith("\\")) {
-    return false;
-  }
-  // SELinux relabel flags are a single letter; must not be treated as a drive letter.
-  if (/^[zZ]$/.test(segment)) {
-    return true;
-  }
-  // Reject other single letters (e.g. stray Windows drive-letter fragments).
-  if (/^[A-Za-z]$/.test(segment)) {
-    return false;
-  }
-  return /^(ro|rw|z|Z)(,|$)/.test(segment) || segment.includes(",");
-}
-
-// Split "host:container[:opts]" safely — Windows drives use "C:" too.
-function parseBindSpec(bind) {
-  if (!bind || typeof bind !== "string") {
-    return null;
-  }
-  const windowsHost = bind.match(/^([A-Za-z]:[\\/][^:]*):(.*)$/);
-  let host;
-  let remainder;
-  if (windowsHost) {
-    host = windowsHost[1];
-    remainder = windowsHost[2];
-  } else {
-    const idx = bind.indexOf(":");
-    if (idx === -1) {
-      return null;
-    }
-    host = bind.slice(0, idx);
-    remainder = bind.slice(idx + 1);
-  }
-
-  const optionSep = remainder.lastIndexOf(":");
-  if (optionSep > 0 && lastSegmentIsMountOptions(remainder.slice(optionSep + 1))) {
-    return {
-      host,
-      container: remainder.slice(0, optionSep),
-      options: remainder.slice(optionSep + 1),
-    };
-  }
-  return { host, container: remainder, options: "" };
-}
-
-function formatBindSpec({ host, container, options }) {
-  if (!host || !container) {
-    return null;
-  }
-  return options ? `${host}:${container}:${options}` : `${host}:${container}`;
-}
-
-// C:\Users\... → /mnt/c/Users/... (how Podman's Windows VM sees the host disk).
-function windowsPathToWslMount(hostPath) {
-  const normalized = String(hostPath || "").replace(/\\/g, "/");
-  const match = normalized.match(/^([A-Za-z]):\/(.*)$/);
-  if (!match) {
-    return normalized;
-  }
-  return `/mnt/${match[1].toLowerCase()}/${match[2]}`;
-}
-
-// Rewrite Windows host paths for Podman: use machine mounts if known, else /mnt/<drive>/.
-function rewriteHostPathForPodman(hostPath, runtime) {
-  if (process.platform !== "win32") {
-    return String(hostPath || "").replace(/\\/g, "/");
-  }
-  const normalized = String(hostPath || "").replace(/\\/g, "/");
-  const mounts = Array.isArray(runtime?.machineMounts) ? runtime.machineMounts : [];
-  for (const mount of mounts) {
-    const source = String(mount.Source || mount.source || "").replace(/\\/g, "/");
-    const destination = mount.Destination || mount.destination || mount.Target || mount.target;
-    if (!source || !destination) {
-      continue;
-    }
-    if (normalized.toLowerCase().startsWith(source.toLowerCase())) {
-      const suffix = normalized.slice(source.length);
-      return `${destination}${suffix}`.replace(/\\/g, "/");
-    }
-  }
-  return windowsPathToWslMount(normalized);
-}
-
 // Read VM type + shared folders from `podman machine inspect` (Win/mac only).
 function inspectPodmanMachine(podmanBin) {
   if (!podmanBin || (process.platform !== "win32" && process.platform !== "darwin")) {
@@ -1348,85 +1260,6 @@ function withPodmanMachineMeta(runtime, podmanBin) {
     vmType: meta.vmType || runtime.vmType || "",
     machineMounts: meta.mounts.length ? meta.mounts : runtime.machineMounts || [],
   };
-}
-
-// Append a mount option like :Z without duplicating it.
-function appendBindOption(bind, option) {
-  if (!bind) {
-    return bind;
-  }
-  const optionPattern = new RegExp(`(^|,)${option}(,|$)`);
-  const lastColon = bind.lastIndexOf(":");
-  if (lastColon === -1) {
-    return `${bind}:${option}`;
-  }
-  const lastPart = bind.slice(lastColon + 1);
-  if (lastSegmentIsMountOptions(lastPart)) {
-    if (optionPattern.test(lastPart) || /(^|,)z(,|$)/i.test(lastPart)) {
-      return bind;
-    }
-    return `${bind},${option}`;
-  }
-  return `${bind}:${option}`;
-}
-
-/**
- * Final pass on HostConfig.Binds before create/run:
- * - Windows Podman: rewrite C:\... → /mnt/c/...
- * - Linux Podman: add :Z for SELinux
- */
-function prepareBindMounts(binds) {
-  if (!Array.isArray(binds)) {
-    return binds;
-  }
-  const runtime = cachedRuntime || {};
-  return binds.map((bind) => {
-    const parsed = parseBindSpec(bind);
-    if (!parsed) {
-      return bind;
-    }
-    let { host, container, options } = parsed;
-    if (runtime.engine === "podman" && process.platform === "win32") {
-      host = rewriteHostPathForPodman(host, runtime);
-    }
-    let formatted = formatBindSpec({ host, container, options }) || bind;
-    if (runtime.engine === "podman" && process.platform === "linux") {
-      formatted = appendBindOption(formatted, "Z");
-    }
-    return formatted;
-  });
-}
-
-// Podman 5/6 on WSL uses netavark+nftables. Very old WSL kernels (before
-// 2.7.5) cannot apply that ruleset. Do not disable networking by default —
-// taxonomy and some pipelines need outbound access. Opt in with
-// PIPECRAFT_PODMAN_NETWORK_NONE=1 or localStorage pipecraft.podmanWindowsNetworkNone=1.
-function applyEngineHostConfig(hostConfig = {}) {
-  const runtime = cachedRuntime || {};
-  if (
-    runtime.engine === "podman" &&
-    process.platform === "win32" &&
-    !hostConfig.NetworkMode &&
-    shouldDisableWindowsPodmanNetwork()
-  ) {
-    return { ...hostConfig, NetworkMode: "none" };
-  }
-  return hostConfig;
-}
-
-function shouldDisableWindowsPodmanNetwork() {
-  if (process.env.PIPECRAFT_PODMAN_NETWORK_NONE === "1") {
-    return true;
-  }
-  try {
-    if (typeof localStorage !== "undefined") {
-      const stored = localStorage.getItem("pipecraft.podmanWindowsNetworkNone");
-      return stored === "1" || stored === "true";
-    }
-  } catch {
-    // Renderer-only storage; ignore in Node/main.
-  }
-  return false;
 }
 
 function engineDisplayName(engine) {
@@ -1544,8 +1377,6 @@ function writeWslResourceConfig({ memoryGb, processors }) {
 
 module.exports = {
   PREFERENCES,
-  appendBindOption,
-  applyEngineHostConfig,
   applyPodmanMachineResources,
   clearRuntimeCache,
   detectEngine,
@@ -1564,7 +1395,6 @@ module.exports = {
   parseHostToOptions,
   pingRuntime,
   persistRuntimePreference,
-  prepareBindMounts,
   readRuntimePreference,
   setCachedRuntime,
   writeWslResourceConfig,
