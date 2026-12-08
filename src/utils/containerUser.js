@@ -18,6 +18,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { ensureImage } = require("./images");
 
 const PROBE_IMAGE = "docker.io/library/busybox:1.36";
 const PROBE_MOUNT = "/pipecraft-probe";
@@ -71,20 +72,11 @@ function applyUserMode(createConfig, mode) {
 
 async function ensureProbeImage(docker) {
   try {
-    await docker.getImage(PROBE_IMAGE).inspect();
+    await ensureImage(docker, PROBE_IMAGE);
     return true;
-  } catch {
-    try {
-      await new Promise((resolve, reject) =>
-        docker.pull(PROBE_IMAGE, (err, stream) =>
-          err || !stream ? reject(err || new Error("no pull stream")) : docker.modem.followProgress(stream, (e) => (e ? reject(e) : resolve()))
-        )
-      );
-      return true;
-    } catch (error) {
-      console.warn(`Container user probe: cannot pull ${PROBE_IMAGE}:`, error?.message || error);
-      return false;
-    }
+  } catch (error) {
+    console.warn(`Container user probe: cannot pull ${PROBE_IMAGE}:`, error?.message || error);
+    return false;
   }
 }
 

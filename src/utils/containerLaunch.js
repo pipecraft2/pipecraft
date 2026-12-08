@@ -11,6 +11,7 @@
 const { PassThrough } = require("stream");
 const { applyUserMode } = require("./containerUser");
 const { engineId, getCachedRuntime } = require("./containerRuntime");
+const { AMD64, qualify } = require("./images");
 
 const STOP_TIMEOUT_SECONDS = 10;
 const initUnsupportedEngines = new Set();
@@ -42,12 +43,12 @@ function buildCreateConfig(spec, userMode, { init = true } = {}) {
   const { imageName, containerName, command, env = [], binds = [], workingDir, hostConfig = {} } = spec;
   return applyUserMode(
     {
-      Image: imageName,
+      Image: qualify(imageName),
       name: containerName,
       Tty: false,
       AttachStdout: true,
       AttachStderr: true,
-      Platform: "linux/amd64",
+      platform: AMD64, // dockerode sends create options as the query too; Docker reads lowercase "platform"
       Env: env,
       HostConfig: { ...hostConfig, Binds: binds, ...(init ? { Init: true } : {}) },
       ...(Array.isArray(command) && command.length ? { Cmd: command } : {}),

@@ -364,14 +364,6 @@ export default {
       });
     },
   },
-  watch: {
-    '$store.state.pullProgress': function(newVal) {
-      console.log('Progress changed to:', newVal);
-    },
-    '$store.state.pullStatus': function(newVal) {
-      console.log('Status changed to:', newVal);
-    }
-  },
 };
 </script>
 

@@ -43,7 +43,6 @@
     "caniuse-lite": "^1.0.30001792",
     "core-js": "^3.6.5",
     "dockerode": "^3.2.1",
-    "dockerode-utils": "^0.0.7",
     "dotenv": "^16.4.7",
     "electron-log": "^4.4.7",
     "electron-updater": "^4.6.5",

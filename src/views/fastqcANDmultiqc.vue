@@ -96,6 +96,7 @@ import { mapGetters } from "vuex";
 import Swal from "sweetalert2";
 import { createUserLock } from "../utils/containerUser";
 import { classifyRunEnd, errorText } from "../utils/containerLaunch";
+import { IMAGES } from "../utils/images";
 
 const { shell } = require("electron");
 
@@ -129,7 +130,7 @@ export default {
       const steps = [
         {
           title: "FastQC failed",
-          imageName: "staphb/fastqc:0.11.9",
+          imageName: IMAGES.fastqc,
           containerName: "PipeCraft_FastQC",
           workingDir: "/input",
           command: [
@@ -142,7 +143,7 @@ export default {
         },
         {
           title: "MultiQC failed",
-          imageName: "ewels/multiqc:1.10",
+          imageName: IMAGES.multiqc,
           containerName: "PipeCraft_MultiQC",
           workingDir: "/input",
           // Omit command so the image ENTRYPOINT/CMD run as usual.

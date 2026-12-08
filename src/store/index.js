@@ -4,7 +4,6 @@ import yaml from 'js-yaml';
 import os from "os";
 import fs from "fs";
 import path from "path";
-import { imageExists } from "dockerode-utils";
 import {
   applyEngineHostConfig,
   detectEngine,
@@ -26,7 +25,7 @@ import {
 import { getWorkflowConfigPath } from "../utils/scriptsPath";
 import { ensureContainerUser } from "../utils/containerUser";
 import { collectStreams, launchContainer } from "../utils/containerLaunch";
-import { OPTIMOTU_IMAGE } from "../utils/images";
+import { AMD64, OPTIMOTU_IMAGE, ensureImage } from "../utils/images";
 var _ = require("lodash");
 const Swal = require("sweetalert2");
 const slash = require("slash");
@@ -35,6 +34,14 @@ const { dialog } = require("@electron/remote");
 // Bumped whenever an engine is activated, so a status check that started earlier
 // does not overwrite the newer result when its slow ping finally returns.
 let engineActivationCount = 0;
+// Pull events shown in the pull snackbar.
+const PULL_STATUS = {
+  Downloading: "Downloading...",
+  Extracting: "Extracting...",
+  "Verifying Checksum": "Verifying...",
+  "Pull complete": "Complete!",
+  "Pulling fs layer": "Preparing download...",
+};
 // Failed status pings in a row; one miss (a busy engine) does not drop it.
 let missedPings = 0;
 
@@ -7086,71 +7093,25 @@ export default new Vuex.Store({
       }
     },
     async imageCheck({ commit }, imageName) {
-      const docker = getDocker();
-      console.log(imageName);
-
-      // Force amd64 everywhere: PipeCraft's published images are amd64-only,
-      // so on arm64 hosts (Apple Silicon) we rely on Docker Desktop's Rosetta /
-      // QEMU emulation. Without an explicit platform, the daemon defaults to the
-      // host arch and pull fails with "no matching manifest for linux/arm64/v8".
-      const PLATFORM = "linux/amd64";
-      const imageNameWithTag = imageName.indexOf(":") > 0 ? imageName : `${imageName}:latest`;
-
-      let gotImg = await imageExists(docker, imageNameWithTag);
-      if (gotImg) return;
-
-      commit("activatePullLoader");
-      console.log(`Pulling image ${imageNameWithTag} (${PLATFORM})`);
-
+      let pulling = false;
       try {
-        const layerProgress = new Map();
-
-        const onProgress = (event) => {
-          if (event.status === "Downloading" && event.progressDetail) {
-            const { current, total } = event.progressDetail;
-            if (current && total) {
-              layerProgress.set(event.id, { current, total });
-
-              let totalCurrent = 0;
-              let totalTotal = 0;
-              layerProgress.forEach(({ current, total }) => {
-                totalCurrent += current;
-                totalTotal += total;
-              });
-
-              const percent = Math.round((totalCurrent / totalTotal) * 100);
-              commit("updatePullProgress", percent);
-              commit("updatePullStatus", "Downloading...");
+        await ensureImage(getDocker(), imageName, {
+          platform: AMD64,
+          onProgress: ({ status, percent }) => {
+            if (!pulling) {
+              pulling = true;
+              console.log(`Pulling image ${imageName} (${AMD64})`);
+              commit("activatePullLoader");
             }
-          } else if (event.status === "Extracting") {
-            commit("updatePullStatus", "Extracting...");
-          } else if (event.status === "Verifying Checksum") {
-            commit("updatePullStatus", "Verifying...");
-          } else if (event.status === "Pull complete") {
-            commit("updatePullStatus", "Complete!");
-          } else if (event.status === "Pulling fs layer") {
-            commit("updatePullStatus", "Preparing download...");
-          }
-        };
-
-        await new Promise((resolve, reject) => {
-          docker.pull(imageNameWithTag, { platform: PLATFORM }, (pullErr, stream) => {
-            if (pullErr) return reject(pullErr);
-            if (!stream) return reject(new Error(`Image '${imageNameWithTag}' could not be pulled`));
-            docker.modem.followProgress(
-              stream,
-              (err) => (err ? reject(err) : resolve()),
-              onProgress
-            );
-          });
+            if (status === "Downloading") commit("updatePullProgress", percent);
+            if (PULL_STATUS[status]) commit("updatePullStatus", PULL_STATUS[status]);
+          },
         });
-
-        console.log(`Pull complete`);
-        commit("deactivatePullLoader");
       } catch (error) {
         console.error("Error pulling image:", error);
-        commit("deactivatePullLoader");
         throw error;
+      } finally {
+        if (pulling) commit("deactivatePullLoader");
       }
     },
     // One container of a run (Run.vue and the QC view): image, name conflicts,

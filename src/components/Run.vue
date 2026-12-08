@@ -47,7 +47,7 @@ import { prepareDbCacheBind } from "../utils/dbCache";
 import { prepareBindMounts, applyEngineHostConfig } from "../utils/containerRuntime";
 import { createUserLock } from "../utils/containerUser";
 import { classifyRunEnd } from "../utils/containerLaunch";
-import { OPTIMOTU_IMAGE } from "../utils/images";
+import { IMAGES } from "../utils/images";
 
 function stoppedError() {
   const error = new Error("Workflow stopped");
@@ -378,7 +378,7 @@ export default {
             await this.$store.dispatch("generateOptimOTUYamlConfig");
           },
           buildSpec: () => ({
-            imageName: OPTIMOTU_IMAGE,
+            imageName: IMAGES.optimotu,
             containerName: "optimotu",
             command: ["bash", "/scripts/run_optimotu_dev.sh"],
             env: [
@@ -411,7 +411,7 @@ export default {
             await this.$store.dispatch("generateFunBarONTConfig");
           },
           buildSpec: () => ({
-            imageName: "pipecraft/funbaront:1-pc1.2.0",
+            imageName: IMAGES.funbaront,
             containerName: "funbaront",
             command: ["/bin/bash", "-c", "bash /scripts/submodules/FunBarONT_Pipeline.sh"],
             env: [
@@ -443,7 +443,7 @@ export default {
             );
             const props = this.createParamsFile(step);
             return {
-              imageName: "pipecraft/nextits:1.1.0-pc1.2.0",
+              imageName: IMAGES.nextits,
               containerName: "Step_1",
               command: ["bash", "-c", "bash /scripts/NextITS_Pipeline.sh"],
               env: props.Env,
