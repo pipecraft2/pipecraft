@@ -94,12 +94,8 @@
 <script>
 import { mapGetters } from "vuex";
 import Swal from "sweetalert2";
-import {
-  prepareBindMounts,
-  applyEngineHostConfig,
-} from "../utils/containerRuntime";
 import { createUserLock } from "../utils/containerUser";
-import { launchContainer } from "../utils/containerLaunch";
+import { classifyRunEnd, errorText } from "../utils/containerLaunch";
 
 const { shell } = require("electron");
 
@@ -117,6 +113,12 @@ export default {
     },
 
     async fastQualityCheck() {
+      // Counts as a run: Start elsewhere is disabled and Stop reaches it.
+      if (this.$store.state.workflowRunCount > 0) {
+        return;
+      }
+      this.$store.commit("addWorkflowRun");
+      this.$store.commit("setStopRequested", false);
       this.$store.state.Qcheck.reportReady = false;
       this.$store.state.Qcheck.reportLoading = true;
 
@@ -124,9 +126,9 @@ export default {
       const format = this.$store.state.Qcheck.fileExtension;
       // FastQC and MultiQC run as the same, probed container user.
       const userLock = createUserLock(() => this.$store.dispatch("resolveContainerUser"));
-
-      try {
-        const fastqcResult = await this.runContainer({
+      const steps = [
+        {
+          title: "FastQC failed",
           imageName: "staphb/fastqc:0.11.9",
           containerName: "PipeCraft_FastQC",
           workingDir: "/input",
@@ -137,131 +139,51 @@ export default {
           ],
           binds: [`${folder}:/input`],
           env: [`format=${format}`],
-          userLock,
-        });
-
-        if (fastqcResult.StatusCode !== 0) {
-          await this.showRunError("FastQC failed", fastqcResult);
-          return;
-        }
-
-        const multiqcResult = await this.runContainer({
+        },
+        {
+          title: "MultiQC failed",
           imageName: "ewels/multiqc:1.10",
           containerName: "PipeCraft_MultiQC",
           workingDir: "/input",
           // Omit command so the image ENTRYPOINT/CMD run as usual.
           binds: [`${folder}/quality_check:/input`],
           env: [`format=${format}`],
-          userLock,
-        });
+        },
+      ];
 
-        if (multiqcResult.StatusCode !== 0) {
-          await this.showRunError("MultiQC failed", multiqcResult);
-          return;
+      try {
+        for (const [i, { title, ...spec }] of steps.entries()) {
+          this.$store.commit("addRunInfo", [true, "Quality check", i, steps.length, spec.containerName]);
+          const result = await this.$store.dispatch("runContainer", { ...spec, userLock });
+          const outcome = classifyRunEnd({
+            stopRequested: this.$store.state.stopRequested,
+            statusCode: result.StatusCode,
+          });
+          if (outcome === "stopped") {
+            return;
+          }
+          if (outcome === "error") {
+            await this.showRunError(title, result);
+            return;
+          }
         }
-
         this.$store.state.Qcheck.reportReady = true;
       } catch (error) {
+        if (error?.stopped || this.$store.state.stopRequested) {
+          return;
+        }
         console.error("FastQC/MultiQC error:", error);
         await Swal.fire({
           title: "Quality check failed",
-          text: this.errorToMessage(error),
+          text: errorText(error) || "Unknown error",
           confirmButtonText: "OK",
           theme: "dark",
         });
       } finally {
         this.$store.state.Qcheck.reportLoading = false;
-      }
-    },
-
-    /**
-     * Same launch path as Run.vue (utils/containerLaunch.js).
-     */
-    async runContainer(spec) {
-      const {
-        imageName,
-        containerName,
-        command,
-        env = [],
-        binds,
-        workingDir,
-        userLock,
-      } = spec;
-
-      await this.$store.dispatch("imageCheck", imageName);
-      await this.$store.dispatch("clearContainerConflicts", containerName);
-      const userMode = await userLock.get();
-
-      const memory = this.$store.state.dockerInfo.MemTotal;
-      const nanoCpus = Math.round(
-        Number(this.$store.state.dockerInfo.NCPU) * 1e9
-      );
-      return launchContainer(
-        this.$docker,
-        {
-          imageName,
-          containerName,
-          command,
-          env,
-          workingDir,
-          binds: prepareBindMounts(binds),
-          hostConfig: applyEngineHostConfig({
-            Memory: memory,
-            NanoCpus: nanoCpus,
-          }),
-        },
-        {
-          userMode,
-          handleStreams: (stdoutStream, stderrStream) =>
-            this.handleDemuxedStreams(stdoutStream, stderrStream),
-        }
-      );
-    },
-
-    handleDemuxedStreams(stdoutStream, stderrStream) {
-      return new Promise((resolve) => {
-        let stdout = "";
-        let stderr = "";
-
-        stdoutStream.on("data", (data) => {
-          const text = data.toString();
-          console.log(text);
-          stdout += text;
-        });
-        stderrStream.on("data", (data) => {
-          const text = data.toString();
-          console.log(text);
-          stderr += text;
-        });
-
-        let endedStdout = false;
-        let endedStderr = false;
-        const tryResolve = () => {
-          if (endedStdout && endedStderr) {
-            resolve({ stdout, stderr });
-          }
-        };
-
-        stdoutStream.on("end", () => {
-          endedStdout = true;
-          tryResolve();
-        });
-        stderrStream.on("end", () => {
-          endedStderr = true;
-          tryResolve();
-        });
-      });
-    },
-
-    errorToMessage(error) {
-      if (!error) return "Unknown error";
-      if (typeof error === "string") return error;
-      if (error.message) return error.message;
-      if (error.json && error.json.message) return error.json.message;
-      try {
-        return JSON.stringify(error);
-      } catch (_) {
-        return String(error);
+        this.$store.commit("resetRunInfo");
+        this.$store.commit("setStopRequested", false);
+        this.$store.commit("removeWorkflowRun");
       }
     },
 

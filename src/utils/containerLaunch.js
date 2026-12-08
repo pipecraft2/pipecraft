@@ -57,6 +57,26 @@ function buildCreateConfig(spec, userMode, { init = true } = {}) {
   );
 }
 
+/**
+ * Collect a container's demuxed output; resolves to `{ stdout, stderr }` once
+ * both streams end. Each chunk is echoed to the console and, if given, `log`.
+ */
+function collectStreams(stdoutStream, stderrStream, { log = null, sanitizeChunk = null } = {}) {
+  return new Promise((resolve) => {
+    const out = { stdout: "", stderr: "" };
+    let open = 2;
+    for (const [stream, key] of [[stdoutStream, "stdout"], [stderrStream, "stderr"]]) {
+      stream.on("data", (data) => {
+        const text = sanitizeChunk ? sanitizeChunk(data.toString()) : data.toString();
+        console.log(text);
+        out[key] += text;
+        if (log) log.write(text);
+      });
+      stream.on("end", () => (open -= 1) || resolve(out));
+    }
+  });
+}
+
 /** The engine could not find/run its init binary (docker-init, catatonit). */
 const isInitError = (err) => /docker-init|catatonit|\btini\b|container-init binary/i.test(errorText(err));
 
@@ -107,7 +127,7 @@ async function createAttachStart(docker, createConfig, handleStreams, shouldAbor
  * Run one container to completion. `handleStreams(stdout, stderr)` must resolve
  * to `{ stdout, stderr }` once both streams end. Binds must be prepared already.
  */
-async function launchContainer(docker, spec, { userMode, handleStreams, shouldAbort = null }) {
+async function launchContainer(docker, spec, { userMode, handleStreams = collectStreams, shouldAbort = null }) {
   const key = engineId(getCachedRuntime());
   let container = null;
   try {
@@ -153,6 +173,8 @@ function resetInitSupportForTests() {
 module.exports = {
   buildCreateConfig,
   classifyRunEnd,
+  collectStreams,
+  errorText,
   launchContainer,
   resetInitSupportForTests,
   stopAndRemoveContainer,

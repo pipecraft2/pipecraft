@@ -46,7 +46,7 @@ import { buildFileBinds, containerPathsByInput } from "../utils/fileMounts";
 import { prepareDbCacheBind } from "../utils/dbCache";
 import { prepareBindMounts, applyEngineHostConfig } from "../utils/containerRuntime";
 import { createUserLock } from "../utils/containerUser";
-import { launchContainer, classifyRunEnd } from "../utils/containerLaunch";
+import { classifyRunEnd } from "../utils/containerLaunch";
 import { OPTIMOTU_IMAGE } from "../utils/images";
 
 function stoppedError() {
@@ -182,61 +182,6 @@ export default {
     },
 
     /**
-     * One dockerode path for every workflow and every step (shared with
-     * fastqcANDmultiqc.vue through utils/containerLaunch.js).
-     * The container user comes from the per-engine probe, locked for the
-     * whole run by `userLock`. Removes the container when it exits.
-     * Does not reset workingDir.
-     */
-    async runContainer(spec) {
-      const {
-        imageName,
-        containerName,
-        command,
-        env = [],
-        binds,
-        workingDir,
-        log,
-        sanitizeChunk,
-        userLock,
-      } = spec;
-
-      await this.$store.dispatch("imageCheck", imageName);
-      await this.$store.dispatch("clearContainerConflicts", containerName);
-      const userMode = await userLock.get();
-      // Stop pressed while the image was pulling or the probe ran: there is
-      // no container yet, so do not create one.
-      if (this.$store.state.stopRequested) {
-        throw stoppedError();
-      }
-
-      const memory = this.$store.state.dockerInfo.MemTotal;
-      const nanoCpus = Math.round(Number(this.$store.state.dockerInfo.NCPU) * 1e9);
-      return launchContainer(
-        this.$docker,
-        {
-          imageName,
-          containerName,
-          command,
-          workingDir,
-          env: [
-            `fileFormat=${this.$store.state.data.fileFormat}`,
-            `readType=${this.$store.state.data.readType}`,
-            ...env,
-          ],
-          binds: prepareBindMounts(binds),
-          hostConfig: applyEngineHostConfig({ Memory: memory, NanoCpus: nanoCpus }),
-        },
-        {
-          userMode,
-          shouldAbort: () => this.$store.state.stopRequested,
-          handleStreams: (stdoutStream, stderrStream) =>
-            this.handleDemuxedStreams(stdoutStream, stderrStream, log, sanitizeChunk),
-        }
-      );
-    },
-
-    /**
      * Shared orchestrator. Premade pipelines pass many steps; OptimOTU,
      * NextITS, FunBarONT, and Quick tools pass one.
      */
@@ -311,12 +256,9 @@ export default {
           const spec = typeof step.buildSpec === "function"
             ? await step.buildSpec()
             : step;
-          const containerName = spec.containerName;
-          this.$store.state.runInfo.active = true;
-          this.$store.state.runInfo.containerID = containerName;
-          this.updateRunInfo(i, steps.length, containerName, name);
+          this.updateRunInfo(i, steps.length, spec.containerName, name);
 
-          const runResult = await this.runContainer({
+          const runResult = await this.$store.dispatch("runContainer", {
             ...spec,
             userLock,
             log,
@@ -338,7 +280,7 @@ export default {
             if (i < steps.length - 1) {
               // Between steps keep the Stop button: the next step may spend
               // time pulling its image. finishRun resets it at the end.
-              this.$store.state.runInfo.containerID = null;
+              this.$store.commit("setRunContainerID", null);
             } else {
               this.$store.commit("resetRunInfo");
             }
@@ -834,41 +776,6 @@ export default {
           .replace(/\r/g, "")
       );
     },
-    handleDemuxedStreams(stdoutStream, stderrStream, log, sanitizeChunk) {
-      return new Promise((resolve) => {
-        let stdout = '';
-        let stderr = '';
-        const clean = (text) => (sanitizeChunk ? sanitizeChunk(text) : text);
-
-        const onStdout = (data) => {
-          const text = clean(data.toString());
-          console.log(text);
-          stdout += text;
-          if (log) log.write(text);
-        };
-        const onStderr = (data) => {
-          const text = clean(data.toString());
-          console.log(text);
-          stderr += text;
-          if (log) log.write(text);
-        };
-
-        stdoutStream.on('data', onStdout);
-        stderrStream.on('data', onStderr);
-
-        let endedStdout = false;
-        let endedStderr = false;
-        const tryResolve = () => {
-          if (endedStdout && endedStderr) {
-            resolve({ stdout, stderr });
-          }
-        };
-
-        stdoutStream.on('end', () => { endedStdout = true; tryResolve(); });
-        stderrStream.on('end', () => { endedStderr = true; tryResolve(); });
-      });
-    },
-
     extractPipelineError(stdout = '', stderr = '') {
       const combined = `${stdout || ''}\n${stderr || ''}`;
       const cleaned = combined

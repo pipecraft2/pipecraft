@@ -6,6 +6,7 @@ import fs from "fs";
 import path from "path";
 import { imageExists } from "dockerode-utils";
 import {
+  applyEngineHostConfig,
   detectEngine,
   detectionIsStale,
   detectRuntimes,
@@ -17,11 +18,13 @@ import {
   getDocker,
   pingRuntime,
   persistRuntimePreference,
+  prepareBindMounts,
   readRuntimePreference,
   setCachedRuntime,
 } from "../utils/containerRuntime";
 import { getWorkflowConfigPath } from "../utils/scriptsPath";
 import { ensureContainerUser } from "../utils/containerUser";
+import { collectStreams, launchContainer } from "../utils/containerLaunch";
 import { OPTIMOTU_IMAGE } from "../utils/images";
 var _ = require("lodash");
 const Swal = require("sweetalert2");
@@ -6605,6 +6608,9 @@ export default new Vuex.Store({
     setStopRequested(state, value) {
       state.stopRequested = Boolean(value);
     },
+    setRunContainerID(state, containerID) {
+      state.runInfo.containerID = containerID || null;
+    },
     resetRunInfo(state) {
       state.runInfo = {
         active: false,
@@ -7127,6 +7133,35 @@ export default new Vuex.Store({
         commit("deactivatePullLoader");
         throw error;
       }
+    },
+    // One container of a run (Run.vue and the QC view): image, name conflicts,
+    // the run's locked user, then the shared launch path. Removes it on exit.
+    async runContainer({ state, dispatch }, { userLock, log, sanitizeChunk, env = [], binds = [], ...spec }) {
+      await dispatch("imageCheck", spec.imageName);
+      await dispatch("clearContainerConflicts", spec.containerName);
+      const userMode = await userLock.get();
+      // Stop pressed while the image was pulling or the probe ran: there is
+      // no container yet, so do not create one.
+      if (state.stopRequested) {
+        throw Object.assign(new Error("Workflow stopped"), { stopped: true });
+      }
+      return launchContainer(
+        getDocker(),
+        {
+          ...spec,
+          env: [`fileFormat=${state.data.fileFormat}`, `readType=${state.data.readType}`, ...env],
+          binds: prepareBindMounts(binds),
+          hostConfig: applyEngineHostConfig({
+            Memory: state.dockerInfo.MemTotal,
+            NanoCpus: Math.round(Number(state.dockerInfo.NCPU) * 1e9),
+          }),
+        },
+        {
+          userMode,
+          shouldAbort: () => state.stopRequested,
+          handleStreams: (stdout, stderr) => collectStreams(stdout, stderr, { log, sanitizeChunk }),
+        }
+      );
     },
     async clearContainerConflicts(_, Hostname) {
       console.log(Hostname);
