@@ -118,9 +118,18 @@ async function pingRuntime(candidate, timeout = 5000) {
   if (!candidate?.options) {
     return null;
   }
-  const version = await getDocker(candidate, { timeout }).version();
+  const docker = getDocker(candidate, { timeout });
+  const [version, info] = await Promise.all([docker.version(), docker.info()]);
   const engine = identifyEngineFromVersion(version) || candidate.engine;
-  return { ...candidate, engine, version: version?.Version || "" };
+  const securityOptions = Array.isArray(info?.SecurityOptions) ? info.SecurityOptions : [];
+  return {
+    ...candidate,
+    engine,
+    version: version?.Version || "",
+    securityOptions,
+    // The engine says whether it is rootless; the socket path is only a guess.
+    rootless: securityOptions.length ? securityOptions.some((o) => o.includes("name=rootless")) : candidate.rootless,
+  };
 }
 
 // Polls until the engine answers. Pings the known address and re-detects only
@@ -282,26 +291,8 @@ function parseHostToOptions(dockerHost) {
     return { socketPath: `\\\\.\\pipe\\${pipeName}` };
   }
 
-  if (dockerHost.startsWith("tcp://") || dockerHost.startsWith("http://")) {
-    const endpoint = new URL(dockerHost);
-    return {
-      host: endpoint.hostname,
-      port: Number(endpoint.port || 2375),
-      protocol: "http",
-    };
-  }
-
-  if (dockerHost.startsWith("https://")) {
-    const endpoint = new URL(dockerHost);
-    return {
-      host: endpoint.hostname,
-      port: Number(endpoint.port || 2376),
-      protocol: "https",
-    };
-  }
-
-  if (dockerHost.startsWith("ssh://")) {
-    throw new Error("SSH container endpoints are not supported. Use a local socket or named pipe.");
+  if (/^(tcp|http|https|ssh):\/\//.test(dockerHost)) {
+    return remoteOptions(dockerHost);
   }
 
   if (dockerHost.startsWith("\\\\.\\pipe\\") || dockerHost.startsWith("//./pipe/")) {
@@ -313,6 +304,40 @@ function parseHostToOptions(dockerHost) {
   }
 
   throw new Error(`Unsupported container endpoint: ${dockerHost}`);
+}
+
+// Remote engine, read like docker-modem does: ssh:// (Docker only: it runs
+// `docker system dial-stdio` on the host), TLS when https/2376/DOCKER_TLS_VERIFY,
+// with ca/cert/key.pem from DOCKER_CERT_PATH.
+function remoteOptions(dockerHost) {
+  const endpoint = new URL(dockerHost);
+  if (endpoint.protocol === "ssh:") {
+    return {
+      protocol: "ssh",
+      host: endpoint.hostname,
+      port: Number(endpoint.port || 22),
+      ...(endpoint.username ? { username: decodeURIComponent(endpoint.username) } : {}),
+      sshOptions: { agent: process.env.SSH_AUTH_SOCK },
+    };
+  }
+  const tls =
+    endpoint.protocol === "https:" || endpoint.port === "2376" || process.env.DOCKER_TLS_VERIFY === "1";
+  const options = { protocol: tls ? "https" : "http", host: endpoint.hostname, port: Number(endpoint.port || (tls ? 2376 : 2375)) };
+  const certDir = process.env.DOCKER_CERT_PATH;
+  for (const key of tls && certDir ? ["ca", "cert", "key"] : []) {
+    const file = path.join(certDir, `${key}.pem`);
+    if (fs.existsSync(file)) options[key] = fs.readFileSync(file);
+  }
+  return options;
+}
+
+function canWrite(candidate) {
+  try {
+    fs.accessSync(candidate, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function pathLooksUsable(candidate) {
@@ -478,6 +503,13 @@ function dockerSocketCandidates(preferredSocketPath) {
 
   candidates.push("/var/run/docker.sock");
   candidates.push("/run/docker.sock");
+  // Rootless Docker.
+  if (process.env.XDG_RUNTIME_DIR) {
+    candidates.push(path.join(process.env.XDG_RUNTIME_DIR, "docker.sock"));
+  }
+  if (hostInfo.uid != null) {
+    candidates.push(path.join("/run/user", String(hostInfo.uid), "docker.sock"));
+  }
   candidates.push(path.join(home, ".docker", "run", "docker.sock"));
   candidates.push(path.join(home, ".docker", "desktop", "docker.sock"));
   candidates.push(path.join(home, ".colima", "default", "docker.sock"));
@@ -506,10 +538,11 @@ function podmanSocketCandidates(preferredSocketPath) {
     candidates.push(rootlessSocket);
   }
 
-  // Rootful socket is not the default for a normal user session.
-  if (isRootUser()) {
-    candidates.push(defaultRootfulPodmanSocket());
-    candidates.push("/var/run/podman/podman.sock");
+  // Rootful socket: as root, or when this user may use it (e.g. a podman group).
+  for (const rootful of [defaultRootfulPodmanSocket(), "/var/run/podman/podman.sock"]) {
+    if (isRootUser() || canWrite(rootful)) {
+      candidates.push(rootful);
+    }
   }
 
   candidates.push(path.join(home, ".local", "share", "containers", "podman", "machine", "podman.sock"));
@@ -722,13 +755,15 @@ function tryResolveDocker() {
     }
   }
 
+  // Remote (DOCKER_HOST or the CLI context): never add a local socket next to
+  // it; dockerode would use the socket and PipeCraft would treat it as local.
+  if (options?.host) {
+    return describeRuntime("docker", options, { binaryPath: dockerBin });
+  }
   const preferred = options?.socketPath;
   const socketPath = firstUsablePath(dockerSocketCandidates(preferred), preferred);
   if (socketPath) {
     return describeRuntime("docker", { ...(options || {}), socketPath }, { binaryPath: dockerBin });
-  }
-  if (options?.host) {
-    return describeRuntime("docker", options, { binaryPath: dockerBin });
   }
   if (dockerBin && process.platform === "win32") {
     return describeRuntime(
@@ -769,6 +804,15 @@ function tryResolvePodman() {
     }
   }
 
+  if (cliResult.options?.host) {
+    return withPodmanMachineMeta(
+      describeRuntime("podman", cliResult.options, {
+        binaryPath: podmanBin,
+        rootless: cliResult.rootless,
+      }),
+      podmanBin
+    );
+  }
   const preferred = cliResult.options?.socketPath;
   const socketPath = firstUsablePath(podmanSocketCandidates(preferred), null);
   if (socketPath) {
@@ -778,15 +822,6 @@ function tryResolvePodman() {
         { ...(cliResult.options || {}), socketPath },
         { binaryPath: podmanBin, rootless: cliResult.rootless }
       ),
-      podmanBin
-    );
-  }
-  if (cliResult.options?.host) {
-    return withPodmanMachineMeta(
-      describeRuntime("podman", cliResult.options, {
-        binaryPath: podmanBin,
-        rootless: cliResult.rootless,
-      }),
       podmanBin
     );
   }
@@ -1159,14 +1194,19 @@ function getCachedRuntime() {
 // The one place dockerode clients are made (UI, store, probe, ping).
 function getDocker(runtime = cachedRuntime, extra = {}) {
   const Docker = require("dockerode");
-  return new Docker({ ...(runtime?.options || getResolvedDockerodeOptions()), ...extra });
+  const options = runtime?.options || getResolvedDockerodeOptions();
+  // docker-modem merges DOCKER_HOST into the options and a host beats a
+  // socketPath, so for a local socket clear what it would add.
+  const local = options.socketPath ? { host: undefined, port: undefined, protocol: undefined } : {};
+  return new Docker({ ...local, ...options, ...extra });
 }
 
 // Identity of an engine connection: caches (container user, Init support) key on it.
 function engineId(runtime) {
   const o = runtime?.options || {};
   const endpoint = o.socketPath || [o.protocol, o.host, o.port].filter(Boolean).join(":");
-  return [runtime?.engine || "unknown", endpoint, runtime?.version || ""].join("|");
+  const security = (runtime?.securityOptions || []).join(",");
+  return [runtime?.engine || "unknown", endpoint, runtime?.version || "", security].join("|");
 }
 
 // Options object for `new Docker(...)`. Only the engine we connected to —
