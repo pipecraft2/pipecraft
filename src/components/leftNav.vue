@@ -106,9 +106,11 @@
             border: thin #e57373 solid;
             color: red;
           "
+          :disabled="$store.state.stopRequested"
+          :loading="$store.state.stopRequested"
           @click="stopWorkflow"
         >
-          Stop
+          {{ $store.state.stopRequested ? "Stopping…" : "Stop" }}
         </v-btn>
       </v-list-item-content>
       <v-list-item-content v-else>
@@ -159,11 +161,18 @@ export default {
       this.$store.state.selectedSteps = [];
     },
     async stopWorkflow() {
+      if (this.$store.state.stopRequested) {
+        return;
+      }
+      // The run loop sees this flag: whatever exit follows is "stopped" and no
+      // further steps start. Cleared when the run finishes.
+      this.$store.commit("setStopRequested", true);
       const container = this.$docker.getContainer(
         this.$store.state.runInfo.containerID
       );
-      // Graceful: SIGTERM, SIGKILL after the timeout, then remove. The run's
-      // own wait() returns and its cleanup handles an already-removed container.
+      // Graceful: SIGTERM (forwarded by the container's init), SIGKILL after
+      // the timeout, then remove. The run's own wait() returns and its cleanup
+      // handles an already-removed container.
       try {
         await stopAndRemoveContainer(container);
       } finally {

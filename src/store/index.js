@@ -22,6 +22,7 @@ import {
 } from "../utils/containerRuntime";
 import { getWorkflowConfigPath } from "../utils/scriptsPath";
 import { ensureContainerUser } from "../utils/containerUser";
+import { OPTIMOTU_IMAGE } from "../utils/images";
 var _ = require("lodash");
 const Swal = require("sweetalert2");
 const slash = require("slash");
@@ -112,6 +113,9 @@ export default new Vuex.Store({
       reportReady: false,
       reportLoading: false,
     },
+    // Set by the Stop button; the running workflow treats whatever exit
+    // follows as "stopped" and starts no further steps.
+    stopRequested: false,
     runInfo: {
       active: false,
       type: null,
@@ -4476,7 +4480,7 @@ export default new Vuex.Store({
       {
         tooltip: "Specify target taxa and sequence orientation",
         scriptName:"xxx.sh",
-        imageName: "pipecraft/optimotu:5.1.1",
+        imageName: OPTIMOTU_IMAGE,
         serviceName: "target taxa and sequence orientation",
         manualLink: "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#target-taxa-and-sequence-orientation",
         disabled: "never",
@@ -4549,7 +4553,7 @@ export default new Vuex.Store({
                     in the positive control samples, and their presence in other samples is indicative of cross-contamination. 
                     In practice both types are treated the same by the pipeline, they are just reported separately.`,
         scriptName:"xxx.sh",
-        imageName: "pipecraft/optimotu:5.1.1",
+        imageName: OPTIMOTU_IMAGE,
         serviceName: "control sequences",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#control-sequences",
@@ -4579,7 +4583,7 @@ export default new Vuex.Store({
       {
         tooltip: "remove primers sequences and trim the reads; discards all reads that contain N's (ambiguous bases) for following dada2 denoising",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5.1.1",
+        imageName: OPTIMOTU_IMAGE,
         serviceName: "cut primers and trim reads",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#cut-primers-and-trim-reads",
@@ -4677,7 +4681,7 @@ export default new Vuex.Store({
       {
         tooltip: "quality filtering with DADA2 'filterAndTrim' function",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5.1.1",
+        imageName: OPTIMOTU_IMAGE,
         serviceName: "quality filtering",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#id12",
@@ -4710,7 +4714,7 @@ export default new Vuex.Store({
         tooltip: `NON-COSTUMIZABLE SETTINGS here! DADA2 denoising with learnErrors(), dada() and mergePairs() functions with default DADA2 parameters. 
                   Sequences with binned quality scores, as produced by newer Illumina sequencers, are automatically detected, and the error model is adjusted accordingly.`,
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5.1.1",
+        imageName: OPTIMOTU_IMAGE,
         serviceName: "denoising and merging paired-end reads",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#denoising-and-merging-paired-end-reads",
@@ -4723,7 +4727,7 @@ export default new Vuex.Store({
       {
         tooltip: `NON-COSTUMIZABLE SETTINGS here! Chimera filtering with DADA2 'removeBimeraDenovo()' function and vsearch 'uchime_ref' function`,
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5.1.1",
+        imageName: OPTIMOTU_IMAGE,
         serviceName: "chimera filtering",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#id13",
@@ -4736,7 +4740,7 @@ export default new Vuex.Store({
       {
         tooltip: "Filter tag-jumps with UNCROSS2",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5.1.1",
+        imageName: OPTIMOTU_IMAGE,
         serviceName: "filter tag-jumps",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#filter-tag-jumps",
@@ -4772,7 +4776,7 @@ export default new Vuex.Store({
       {
         tooltip: "Statistical sequence models are used for 1) aligning ASVs prior to use of protax and/or NUMT detection; 2) filtering ASVs to remove spurious sequences",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5.1.1",
+        imageName: OPTIMOTU_IMAGE,
         serviceName: "Amplicon model setting",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#amplicon-model-setting",
@@ -4885,7 +4889,7 @@ export default new Vuex.Store({
       {
         tooltip: "Settings for Protax classification",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5.1.1",
+        imageName: OPTIMOTU_IMAGE,
         serviceName: "Protax classification",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#protax-classification",
@@ -4931,7 +4935,7 @@ export default new Vuex.Store({
       {
         tooltip: "Clustering",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5.1.1",
+        imageName: OPTIMOTU_IMAGE,
         serviceName: "Clustering",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#id14",
@@ -6598,6 +6602,9 @@ export default new Vuex.Store({
       state.pullLoader.active = false;
     },
     // runInfo: { active: false, type: null, step: null, nrOfSteps: null },
+    setStopRequested(state, value) {
+      state.stopRequested = Boolean(value);
+    },
     resetRunInfo(state) {
       state.runInfo = {
         active: false,
@@ -7319,8 +7326,9 @@ export default new Vuex.Store({
     // Which user containers run as on the active engine. Probes once per
     // engine/socket/version with busybox; if busybox cannot be pulled and a
     // fallbackImage is given (the workflow's first image, already pulled),
-    // probes with that image instead.
-    async resolveContainerUser({ commit }, { fallbackImage = null } = {}) {
+    // probes with that image instead. `background` (engine activation) only
+    // probes when busybox is already present; otherwise the first run does it.
+    async resolveContainerUser({ commit }, { fallbackImage = null, background = false } = {}) {
       const runtime = getCachedRuntime();
       if (!runtime?.options) {
         throw new Error("No container engine is connected. Choose Docker or Podman in Resource Manager.");
@@ -7329,6 +7337,7 @@ export default new Vuex.Store({
         docker: getDockerInstance(runtime),
         runtime,
         fallbackImage,
+        allowPull: !background,
       });
       if (getCachedRuntime() === runtime) {
         commit("setContainerUser", mode);
@@ -7386,7 +7395,7 @@ export default new Vuex.Store({
         await dispatch("fetchDockerInfo");
         // Measure the container user for this engine in the background (cached
         // per engine, so switching back does not re-probe). Runs await it.
-        dispatch("resolveContainerUser").catch((err) =>
+        dispatch("resolveContainerUser", { background: true }).catch((err) =>
           console.warn("Container user probe failed:", err?.message || err)
         );
         return "running";

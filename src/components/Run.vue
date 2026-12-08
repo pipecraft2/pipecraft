@@ -46,10 +46,14 @@ import { buildFileBinds, containerPathsByInput } from "../utils/fileMounts";
 import { prepareDbCacheBind } from "../utils/dbCache";
 import { prepareBindMounts, applyEngineHostConfig } from "../utils/containerRuntime";
 import { createUserLock } from "../utils/containerUser";
-import { launchContainer } from "../utils/containerLaunch";
+import { launchContainer, classifyRunEnd } from "../utils/containerLaunch";
+import { OPTIMOTU_IMAGE } from "../utils/images";
 
-// Published with this release; bump together with image_mapping.json.
-const OPTIMOTU_IMAGE = "pipecraft/optimotu:5.1.1";
+function stoppedError() {
+  const error = new Error("Workflow stopped");
+  error.stopped = true;
+  return error;
+}
 
 export default {
   name: "Run",
@@ -190,10 +194,12 @@ export default {
 
       await this.$store.dispatch("imageCheck", imageName);
       await this.$store.dispatch("clearContainerConflicts", containerName);
-      const lock = userLock || createUserLock((image) =>
-        this.$store.dispatch("resolveContainerUser", { fallbackImage: image })
-      );
-      const userMode = await lock.get(imageName);
+      const userMode = await userLock.get(imageName);
+      // Stop pressed while the image was pulling or the probe ran: there is
+      // no container yet, so do not create one.
+      if (this.$store.state.stopRequested) {
+        throw stoppedError();
+      }
 
       const memory = this.$store.state.dockerInfo.MemTotal;
       const nanoCpus = Math.round(Number(this.$store.state.dockerInfo.NCPU) * 1e9);
@@ -235,6 +241,7 @@ export default {
           return;
         }
         started = true;
+        this.$store.commit("setStopRequested", false);
 
         // Every container of this run uses the same user. The first container
         // resolves it (probing with its own image if busybox is unavailable).
@@ -296,7 +303,15 @@ export default {
             sanitizeChunk: spec.sanitizeChunk || step.sanitizeChunk,
           });
 
-          if (runResult.StatusCode === 0) {
+          const outcome = classifyRunEnd({
+            stopRequested: this.$store.state.stopRequested,
+            statusCode: runResult.StatusCode,
+          });
+          if (outcome === "stopped") {
+            await this.handleDockerError(stoppedError(), log);
+            return;
+          }
+          if (outcome === "success") {
             if (typeof step.afterStep === "function") {
               await step.afterStep(runResult);
             }
@@ -334,6 +349,7 @@ export default {
       }
       this.$store.commit("addWorkingDir", "/input");
       this.$store.commit("resetRunInfo");
+      this.$store.commit("setStopRequested", false);
       if (startTime) {
         console.log(`Total execution time: ${this.toMinsAndSecs(Date.now() - startTime)}`);
       }
@@ -840,14 +856,12 @@ export default {
 
     async handleDockerError(error, log) {
       const statusCode = error?.StatusCode ?? null;
-      const message = error?.message || '';
 
-      // 143 = SIGTERM from a graceful Stop, 137 = killed after the timeout.
+      // A user-requested stop is "stopped" whatever the exit code; see
+      // classifyRunEnd. Exit codes alone no longer decide it.
       const isGracefulStop =
-        statusCode === 137 ||
-        statusCode === 143 ||
-        message.includes('HTTP code 404') ||
-        message.includes('HTTP code 409');
+        classifyRunEnd({ stopRequested: this.$store.state.stopRequested, statusCode, error }) === "stopped" ||
+        error?.stopped === true;
 
       const toReadable = (err) => {
         if (!err) return 'Unknown error';
@@ -856,7 +870,10 @@ export default {
         try { return JSON.stringify(err); } catch (_) { return String(err); }
       };
 
-      const readable = toReadable(error);
+      let readable = toReadable(error);
+      if (!isGracefulStop && statusCode === 137) {
+        readable = `The container was killed (exit code 137), often because it ran out of memory.\n\n${readable}`;
+      }
 
       if (isGracefulStop) {
         console.info('Docker stop detected:', readable);

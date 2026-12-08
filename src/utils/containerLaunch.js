@@ -5,6 +5,12 @@
  * Every container PipeCraft runs goes through `launchContainer`, which always
  * sets `User` from the locked container-user mode (see containerUser.js), so
  * nothing can skip the per-engine probe.
+ *
+ * Containers get `HostConfig.Init: true` (docker-init / Podman's catatonit as
+ * PID 1). Without it the workflow shell is PID 1, the kernel drops SIGTERM, and
+ * Stop always waits the full timeout before SIGKILL. If the engine has no init
+ * binary, the container is recreated without it (and Init is skipped for the
+ * rest of the session).
  */
 
 const { PassThrough } = require("stream");
@@ -12,18 +18,36 @@ const { applyUserMode } = require("./containerUser");
 
 const STOP_TIMEOUT_SECONDS = 10;
 
-function ignorableContainerError(err) {
-  const msg = err && err.message ? err.message : "";
-  const status = err && err.statusCode;
-  // 304 = already stopped, 404 = gone, 409 = removal already in progress.
-  return (
-    status === 304 ||
-    status === 404 ||
-    status === 409 ||
-    msg.includes("HTTP code 304") ||
-    msg.includes("HTTP code 404") ||
-    msg.includes("HTTP code 409")
-  );
+let initUnsupported = false;
+
+function errorText(err) {
+  return String((err && (err.json?.message || err.message)) || err || "");
+}
+
+function statusOf(err) {
+  if (err && err.statusCode) {
+    return err.statusCode;
+  }
+  const match = /HTTP code (\d{3})/.exec(errorText(err));
+  return match ? Number(match[1]) : null;
+}
+
+/** stop(): 304 = already stopped, 404 = gone. */
+function ignorableStopError(err) {
+  const status = statusOf(err);
+  return status === 304 || status === 404;
+}
+
+/**
+ * remove(): 404 = gone; 409 only when a removal is already in progress.
+ * A 409 "container is running" is NOT ignorable: it needs the force fallback.
+ */
+function ignorableRemoveError(err) {
+  const status = statusOf(err);
+  if (status === 404) {
+    return true;
+  }
+  return status === 409 && /already in progress/i.test(errorText(err));
 }
 
 /**
@@ -37,19 +61,19 @@ async function stopAndRemoveContainer(container, timeout = STOP_TIMEOUT_SECONDS)
   try {
     await container.stop({ t: timeout });
   } catch (err) {
-    if (!ignorableContainerError(err)) {
+    if (!ignorableStopError(err)) {
       console.warn("Non-fatal stop error:", err);
     }
   }
   try {
     await container.remove({ v: true });
   } catch (err) {
-    if (!ignorableContainerError(err)) {
-      // Last resort so a stuck container does not block the next run's name.
+    if (!ignorableRemoveError(err)) {
+      // Still running (stop failed) or stuck: force so the next run's name is free.
       try {
         await container.remove({ v: true, force: true });
       } catch (forceErr) {
-        if (!ignorableContainerError(forceErr)) {
+        if (!ignorableRemoveError(forceErr)) {
           console.warn("Non-fatal remove error:", forceErr);
         }
       }
@@ -74,7 +98,7 @@ function waitWithTimeout(promise, ms) {
 }
 
 /** Build the dockerode create config. Pure; exported for tests. */
-function buildCreateConfig(spec, userMode) {
+function buildCreateConfig(spec, userMode, { init = true } = {}) {
   const { imageName, containerName, command, env = [], binds = [], workingDir, hostConfig = {} } = spec;
   const createConfig = {
     Image: imageName,
@@ -86,6 +110,9 @@ function buildCreateConfig(spec, userMode) {
     Env: [...env],
     HostConfig: { ...hostConfig, Binds: binds },
   };
+  if (init) {
+    createConfig.HostConfig.Init = true;
+  }
   if (Array.isArray(command) && command.length > 0) {
     createConfig.Cmd = command;
   }
@@ -95,17 +122,32 @@ function buildCreateConfig(spec, userMode) {
   return applyUserMode(createConfig, userMode);
 }
 
-/**
- * Run one container to completion.
- * `handleStreams(stdout, stderr)` must resolve to `{ stdout, stderr }` once
- * both streams end. Binds must already be prepared for the engine.
- */
-async function launchContainer(docker, spec, { userMode, handleStreams }) {
-  const createConfig = buildCreateConfig(spec, userMode);
-  let container = null;
-  try {
-    container = await docker.createContainer(createConfig);
+/** The engine could not find/run its init binary (docker-init, catatonit). */
+function isInitError(err) {
+  return /docker-init|catatonit|tini|\binit\b.*(not found|no such file)|(not found|no such file).*\binit\b/i.test(
+    errorText(err)
+  );
+}
 
+/**
+ * How a finished or failed run should be reported. A user-requested stop is
+ * "stopped" whatever the exit code (143 SIGTERM, 137 SIGKILL, 130, 1, or 0 from
+ * a script that traps SIGTERM). Without a stop request, 137 is a kill (often
+ * out of memory) and is reported as an error.
+ */
+function classifyRunEnd({ stopRequested = false, statusCode = null, error = null } = {}) {
+  if (stopRequested) {
+    return "stopped";
+  }
+  if (!error && statusCode === 0) {
+    return "success";
+  }
+  return "error";
+}
+
+async function createAttachStart(docker, createConfig, handleStreams) {
+  const container = await docker.createContainer(createConfig);
+  try {
     const attachStream = await container.attach({ stream: true, stdout: true, stderr: true });
     const stdoutStream = new PassThrough();
     const stderrStream = new PassThrough();
@@ -116,17 +158,50 @@ async function launchContainer(docker, spec, { userMode, handleStreams }) {
     };
     attachStream.on("end", endStreams);
     attachStream.on("close", endStreams);
-
     const logPromise = handleStreams(stdoutStream, stderrStream);
-
     await container.start();
+    return { container, logPromise, endStreams };
+  } catch (err) {
+    err.container = container;
+    throw err;
+  }
+}
+
+/**
+ * Run one container to completion.
+ * `handleStreams(stdout, stderr)` must resolve to `{ stdout, stderr }` once
+ * both streams end. Binds must already be prepared for the engine.
+ */
+async function launchContainer(docker, spec, { userMode, handleStreams }) {
+  let container = null;
+  try {
+    let started;
+    const useInit = !initUnsupported;
+    try {
+      started = await createAttachStart(docker, buildCreateConfig(spec, userMode, { init: useInit }), handleStreams);
+    } catch (err) {
+      if (!useInit || !isInitError(err)) {
+        container = err.container || null;
+        throw err;
+      }
+      console.warn("Container engine has no init binary; running without Init:", errorText(err));
+      initUnsupported = true;
+      await stopAndRemoveContainer(err.container, 0);
+      try {
+        started = await createAttachStart(docker, buildCreateConfig(spec, userMode, { init: false }), handleStreams);
+      } catch (retryErr) {
+        container = retryErr.container || null;
+        throw retryErr;
+      }
+    }
+    container = started.container;
     const data = await container.wait();
-    endStreams();
+    started.endStreams();
 
     let stdout = "";
     let stderr = "";
     try {
-      const res = await waitWithTimeout(logPromise, 2000);
+      const res = await waitWithTimeout(started.logPromise, 2000);
       stdout = res.stdout || "";
       stderr = res.stderr || "";
     } catch (err) {
@@ -138,10 +213,19 @@ async function launchContainer(docker, spec, { userMode, handleStreams }) {
   }
 }
 
+function resetInitSupportForTests() {
+  initUnsupported = false;
+}
+
 module.exports = {
   STOP_TIMEOUT_SECONDS,
   buildCreateConfig,
+  classifyRunEnd,
+  ignorableRemoveError,
+  ignorableStopError,
+  isInitError,
   launchContainer,
+  resetInitSupportForTests,
   stopAndRemoveContainer,
   waitWithTimeout,
 };

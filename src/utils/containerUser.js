@@ -16,18 +16,27 @@
  *                                     (Docker daemon with userns-remap)
  *   4. otherwise block runs with a clear error.
  *
+ * If every attempt failed to even run (engine error, not a measurement) in the
+ * hidden ~/.cache/pipecraft folder, the probe is retried once in a visible
+ * folder under $HOME, because snap-confined Docker cannot see hidden paths.
+ *
  * On Windows and macOS hosts the engine runs inside a VM and file sharing
  * makes every written file appear as the host user's, so ownership cannot be
  * measured; 0:0 is used without probing. The same applies to remote engines
  * (tcp:// or ssh:// hosts), whose bind paths are not on this machine.
  *
- * Results are cached per engine (engine type + socket/host + engine version),
- * so switching engines back and forth does not re-probe, while a new socket or
- * engine version does. Callers lock one result per workflow run, so every
- * container of a run uses the same user.
+ * Results are cached per engine (type + socket/host + version + security
+ * options), so switching engines back and forth does not re-probe, while a new
+ * socket, version or daemon config does. Blocked results are never cached, so
+ * the next run probes again. Callers lock one result per workflow run, so
+ * every container of a run uses the same user.
+ *
+ * Every engine call is bounded by a timeout: a busybox pull that times out is
+ * treated like being offline (the first run probes with its own image), and a
+ * probe attempt that times out counts as an engine error.
  *
  * Plain CommonJS with no Electron/Vue imports so the decision logic can be
- * unit tested with `node --test`.
+ * unit tested with plain Node.
  */
 
 const fs = require("fs");
@@ -37,23 +46,46 @@ const path = require("path");
 const PROBE_IMAGE = "docker.io/library/busybox:1.36";
 const PROBE_MOUNT = "/pipecraft-probe";
 const ROOT_USER = "0:0";
+const PROBE_DIR_PREFIX = "user-probe-";
+const VISIBLE_PROBE_DIR_PREFIX = "pipecraft-probe-tmp-";
+const STALE_PROBE_DIR_MS = 60 * 60 * 1000;
+
+const DEFAULT_TIMEOUTS = {
+  pullMs: 30000, // busybox pull; on timeout probe with the workflow image
+  attemptMs: 15000, // one probe container: create + start + wait
+  engineMs: 10000, // version / info / image inspect
+};
 
 const OUTCOME = {
   OWNED: "owned", // file written and owned by the host user
   FOREIGN: "foreign", // file written but owned by another UID (root, subuid, remap)
-  DENIED: "denied", // container could not write the file
-  ERROR: "error", // container could not be created or started at all
+  DENIED: "denied", // container ran but could not write the file
+  ERROR: "error", // container could not be created, started or finished in time
 };
 
-/** Classify one probe attempt from the container exit code and the file owner. */
-function classifyOutcome({ fileUid, hostUid, error } = {}) {
-  if (error) {
-    return OUTCOME.ERROR;
+class TimeoutError extends Error {
+  constructor(what, ms) {
+    super(`${what} timed out after ${ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`}`);
+    this.name = "TimeoutError";
+    this.timeout = true;
   }
+}
+
+function withTimeout(promise, ms, what) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new TimeoutError(what, ms)), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** Classify one probe attempt from the owner of the file it wrote. */
+function classifyOutcome({ fileUid, hostUid } = {}) {
   if (fileUid == null) {
     return OUTCOME.DENIED;
   }
-  // The exit code does not matter once the file exists: ownership is the signal.
   return Number(fileUid) === Number(hostUid) ? OUTCOME.OWNED : OUTCOME.FOREIGN;
 }
 
@@ -76,6 +108,11 @@ function makeMode(attempt, extra = {}) {
     error: "",
     ...extra,
   };
+}
+
+/** True when no attempt produced a measurement (all engine errors). */
+function allErrored(history) {
+  return history.length > 0 && history.every((h) => h.outcome === OUTCOME.ERROR);
 }
 
 /**
@@ -119,12 +156,21 @@ function blockedMessage(history) {
       return `${how}: ${h.outcome}${detail}`;
     })
     .join("; ");
+  if (allErrored(history)) {
+    return (
+      "PipeCraft could not run its small test container to find out which user " +
+      "workflows should run as, so workflows are blocked for now. Check that the " +
+      "container engine is running and can pull or use the busybox image, and " +
+      "that it can access folders in your home directory (snap-installed Docker " +
+      `cannot see hidden folders such as ~/.cache). Starting a run tries again. Tried ${tried}.`
+    );
+  }
   return (
     "PipeCraft could not find a container user that writes files you own in " +
     "your folders, so workflows are blocked to avoid creating files you " +
     "cannot edit or delete. The container engine may use a user-namespace " +
     "remapping that cannot be turned off for single containers, or folder " +
-    `access is denied (e.g. SELinux). Tried ${tried}.`
+    `access is denied (e.g. SELinux). Starting a run tries again. Tried ${tried}.`
   );
 }
 
@@ -139,6 +185,10 @@ function unmeasuredMode(reason) {
     source: reason,
     history: [],
   };
+}
+
+function deferredMode(reason) {
+  return { deferred: true, blocked: false, user: null, mode: "deferred", source: reason, error: "", history: [] };
 }
 
 /**
@@ -158,11 +208,14 @@ function skipProbeReason({ platform = process.platform, runtime } = {}) {
   return "";
 }
 
-/** Cache key: engine + endpoint + version. A new socket or version re-probes. */
-function engineKey(runtime, version) {
+/**
+ * Cache key: engine + endpoint + version + daemon identity. A new socket,
+ * version, or daemon security config (rootless, userns-remap) re-probes.
+ */
+function engineKey(runtime, version, identity = "") {
   const options = runtime?.options || {};
   const endpoint = options.socketPath || [options.protocol, options.host, options.port].filter(Boolean).join(":");
-  return [runtime?.engine || "unknown", endpoint || "default", version || "unknown"].join("|");
+  return [runtime?.engine || "unknown", endpoint || "default", version || "unknown", identity || ""].join("|");
 }
 
 /** dockerode create options for a container running as `mode`. */
@@ -196,14 +249,46 @@ function currentIds() {
   return { uid: process.getuid(), gid: process.getgid() };
 }
 
-// A probe folder under the home directory mirrors where work folders usually
-// live (snap-confined Docker, for example, cannot see the host /tmp).
-function makeProbeDir() {
-  const bases = [path.join(os.homedir(), ".cache", "pipecraft"), os.tmpdir()];
+function defaultProbeBases(home = os.homedir()) {
+  const cacheHome = process.env.XDG_CACHE_HOME || path.join(home, ".cache");
+  return {
+    hidden: [path.join(cacheHome, "pipecraft"), os.tmpdir()],
+    visible: [home],
+  };
+}
+
+/** Remove probe folders left behind by a crash or kill, older than an hour. */
+function sweepStaleProbeDirs(bases, now = Date.now()) {
+  for (const base of bases) {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(base);
+    } catch {
+      continue;
+    }
+    for (const name of entries) {
+      if (!name.startsWith(PROBE_DIR_PREFIX) && !name.startsWith(VISIBLE_PROBE_DIR_PREFIX)) {
+        continue;
+      }
+      const full = path.join(base, name);
+      try {
+        if (now - fs.statSync(full).mtimeMs > STALE_PROBE_DIR_MS) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch {
+        // not ours to worry about
+      }
+    }
+  }
+}
+
+// mkdtemp creates the folder with mode 0700: writable by the host user only,
+// so a mapped/foreign UID cannot succeed by accident through "other" bits.
+function makeProbeDir(bases, prefix) {
   for (const base of bases) {
     try {
       fs.mkdirSync(base, { recursive: true });
-      return fs.mkdtempSync(path.join(base, "user-probe-"));
+      return fs.mkdtempSync(path.join(base, prefix));
     } catch {
       // try the next base
     }
@@ -211,17 +296,17 @@ function makeProbeDir() {
   throw new Error("Could not create a temporary folder for the container user probe.");
 }
 
-async function imagePresent(docker, image) {
+async function imagePresent(docker, image, timeouts) {
   try {
-    await docker.getImage(image).inspect();
+    await withTimeout(docker.getImage(image).inspect(), timeouts.engineMs, "image inspect");
     return true;
   } catch {
     return false;
   }
 }
 
-async function pullImage(docker, image) {
-  await new Promise((resolve, reject) => {
+function pullImage(docker, image) {
+  return new Promise((resolve, reject) => {
     docker.pull(image, (err, stream) => {
       if (err) return reject(err);
       if (!stream) return reject(new Error(`Image '${image}' could not be pulled`));
@@ -230,27 +315,51 @@ async function pullImage(docker, image) {
   });
 }
 
-/** Make sure busybox is available. Resolves false when it cannot be pulled. */
-async function ensureProbeImage(docker, image = PROBE_IMAGE) {
-  if (await imagePresent(docker, image)) {
-    return true;
+/**
+ * Make sure busybox is available. Resolves "present", "pulled", or "missing"
+ * (cannot pull, pull timed out, or pulling not allowed).
+ */
+async function ensureProbeImage(docker, { image = PROBE_IMAGE, allowPull = true, timeouts = DEFAULT_TIMEOUTS } = {}) {
+  if (await imagePresent(docker, image, timeouts)) {
+    return "present";
+  }
+  if (!allowPull) {
+    return "missing";
   }
   try {
-    await pullImage(docker, image);
-    return true;
+    await withTimeout(pullImage(docker, image), timeouts.pullMs, `pulling ${image}`);
+    return "pulled";
   } catch (error) {
     console.warn(`Container user probe: cannot pull ${image}:`, error?.message || error);
-    return false;
+    return "missing";
   }
 }
 
+async function forceRemove(docker, container, name) {
+  const target = container || (name ? docker.getContainer(name) : null);
+  if (!target) {
+    return;
+  }
+  try {
+    await target.remove({ v: true, force: true });
+  } catch {
+    // already gone
+  }
+}
+
+let probeCounter = 0;
+
 /** Run one attempt: write <dir>/<attempt>.txt as the attempt's user. */
-async function runProbeContainer({ docker, image, attempt, probeDir, hostUid, prepareBinds, platform }) {
+async function runProbeContainer({ docker, image, attempt, probeDir, hostUid, prepareBinds, platform, timeouts }) {
   const fileName = `${attempt.id}.txt`;
   const hostFile = path.join(probeDir, fileName);
   const binds = prepareBinds([`${probeDir}:${PROBE_MOUNT}`]);
+  probeCounter += 1;
+  // Named, so a container whose create call timed out can still be removed.
+  const name = `pipecraft-user-probe-${process.pid}-${Date.now()}-${probeCounter}`;
   const createConfig = {
     Image: image,
+    name,
     // Override image entrypoints (conda activation etc.) on workflow images.
     Entrypoint: ["sh", "-c"],
     Cmd: [`echo pipecraft > ${PROBE_MOUNT}/${fileName}`],
@@ -264,20 +373,20 @@ async function runProbeContainer({ docker, image, attempt, probeDir, hostUid, pr
   let container = null;
   let exitCode = null;
   try {
-    container = await docker.createContainer(createConfig);
-    await container.start();
-    const data = await container.wait();
-    exitCode = data?.StatusCode;
+    await withTimeout(
+      (async () => {
+        container = await docker.createContainer(createConfig);
+        await container.start();
+        const data = await container.wait();
+        exitCode = data?.StatusCode;
+      })(),
+      timeouts.attemptMs,
+      "probe container"
+    );
   } catch (error) {
     return { outcome: OUTCOME.ERROR, detail: error?.message || String(error) };
   } finally {
-    if (container) {
-      try {
-        await container.remove({ v: true, force: true });
-      } catch {
-        // already gone
-      }
-    }
+    await forceRemove(docker, container, name);
   }
   let fileUid = null;
   try {
@@ -290,18 +399,40 @@ async function runProbeContainer({ docker, image, attempt, probeDir, hostUid, pr
   return { outcome, detail };
 }
 
+async function probeInDir({ bases, prefix, ...attemptArgs }) {
+  const probeDir = makeProbeDir(bases, prefix);
+  try {
+    const mode = await decideContainerUser({
+      hostUid: attemptArgs.hostUid,
+      hostGid: attemptArgs.hostGid,
+      runAttempt: (attempt) => runProbeContainer({ ...attemptArgs, attempt, probeDir }),
+    });
+    return { ...mode, probeDir };
+  } finally {
+    try {
+      fs.rmSync(probeDir, { recursive: true, force: true });
+    } catch (error) {
+      console.warn("Could not remove probe folder", probeDir, error?.message || error);
+    }
+  }
+}
+
 /**
  * Measure the container user for one engine. `image` defaults to busybox.
- * Returns a mode object; `deferred: true` means busybox was unavailable and
- * the caller should probe again with a workflow image.
+ * Returns a mode object; `deferred: true` means busybox was unavailable (or
+ * pulling was not allowed) and the caller should probe again with a workflow
+ * image.
  */
 async function probeContainerUser({
   docker,
   runtime,
   image = null,
+  allowPull = true,
   platform = process.platform,
   ids = currentIds(),
   prepareBinds = (binds) => require("./containerRuntime").prepareBindMounts(binds),
+  probeBases = defaultProbeBases(),
+  timeouts = DEFAULT_TIMEOUTS,
 } = {}) {
   const skip = skipProbeReason({ platform, runtime });
   if (skip) {
@@ -314,8 +445,9 @@ async function probeContainerUser({
   let probeImage = image;
   let imagePlatform = null;
   if (!probeImage) {
-    if (!(await ensureProbeImage(docker))) {
-      return { deferred: true, blocked: false, user: null, mode: "deferred", error: "", history: [] };
+    const status = await ensureProbeImage(docker, { allowPull, timeouts });
+    if (status === "missing") {
+      return deferredMode(allowPull ? "busybox-unavailable" : "busybox-not-pulled");
     }
     probeImage = PROBE_IMAGE;
   } else {
@@ -323,38 +455,32 @@ async function probeContainerUser({
     imagePlatform = "linux/amd64";
   }
 
-  const probeDir = makeProbeDir();
-  try {
-    // Writable by the owner only: a mapped/foreign UID must not succeed by
-    // accident through "other" permission bits.
-    fs.chmodSync(probeDir, 0o700);
-    const mode = await decideContainerUser({
-      hostUid: ids.uid,
-      hostGid: ids.gid,
-      runAttempt: (attempt) =>
-        runProbeContainer({
-          docker,
-          image: probeImage,
-          attempt,
-          probeDir,
-          hostUid: ids.uid,
-          prepareBinds,
-          platform: imagePlatform,
-        }),
-    });
-    return { ...mode, image: probeImage };
-  } finally {
-    try {
-      fs.rmSync(probeDir, { recursive: true, force: true });
-    } catch (error) {
-      console.warn("Could not remove probe folder", probeDir, error?.message || error);
+  sweepStaleProbeDirs([...probeBases.hidden, ...probeBases.visible]);
+  const attemptArgs = {
+    docker,
+    image: probeImage,
+    hostUid: ids.uid,
+    hostGid: ids.gid,
+    prepareBinds,
+    platform: imagePlatform,
+    timeouts,
+  };
+  let mode = await probeInDir({ bases: probeBases.hidden, prefix: PROBE_DIR_PREFIX, ...attemptArgs });
+  if (mode.blocked && allErrored(mode.history) && probeBases.visible.length) {
+    // The engine may not see hidden folders (snap Docker): retry once in a
+    // visible folder under $HOME. It is removed again right after.
+    const retry = await probeInDir({ bases: probeBases.visible, prefix: VISIBLE_PROBE_DIR_PREFIX, ...attemptArgs });
+    mode = { ...retry, history: [...mode.history, ...retry.history] };
+    if (retry.blocked) {
+      mode.error = blockedMessage(mode.history);
     }
   }
+  return { ...mode, image: probeImage };
 }
 
 // ---- per-engine cache --------------------------------------------------------
 
-const cache = new Map(); // key -> mode
+const cache = new Map(); // key -> mode (never blocked; deferred allowed)
 const inflight = new Map(); // key -> Promise<mode>
 
 function clearContainerUserCache() {
@@ -362,53 +488,78 @@ function clearContainerUserCache() {
   inflight.clear();
 }
 
-async function engineVersion(docker) {
-  try {
-    const info = await docker.version();
-    return info?.Version || info?.ApiVersion || "";
-  } catch {
-    return "";
-  }
+async function engineIdentity(docker, timeouts = DEFAULT_TIMEOUTS) {
+  const [version, info] = await Promise.all([
+    withTimeout(docker.version(), timeouts.engineMs, "engine version").catch(() => null),
+    typeof docker.info === "function"
+      ? withTimeout(docker.info(), timeouts.engineMs, "engine info").catch(() => null)
+      : null,
+  ]);
+  const security = Array.isArray(info?.SecurityOptions) ? [...info.SecurityOptions].sort().join(",") : "";
+  return {
+    version: version?.Version || version?.ApiVersion || "",
+    // Not info.ID: Podman's compat API returns a new random ID on every call.
+    identity: security,
+  };
 }
 
 /**
  * Cached probe for the active engine. Concurrent callers share one probe.
  * With `fallbackImage`, a busybox-less (offline) engine is probed with that
  * image instead; without it such engines return a `deferred` mode.
+ * With `allowPull: false` (background probe at engine activation) busybox is
+ * not pulled; the probe then happens at the first run.
+ * Blocked results are returned but not cached, so the next call re-probes.
  */
-async function ensureContainerUser({ docker, runtime, fallbackImage = null, probe = probeContainerUser, ...rest } = {}) {
-  const version = await engineVersion(docker);
-  const key = engineKey(runtime, version);
+async function ensureContainerUser({
+  docker,
+  runtime,
+  fallbackImage = null,
+  allowPull = true,
+  probe = probeContainerUser,
+  timeouts = DEFAULT_TIMEOUTS,
+  ...rest
+} = {}) {
+  const { version, identity } = await engineIdentity(docker, timeouts);
+  const key = engineKey(runtime, version, identity);
   const cached = cache.get(key);
-  if (cached && !(cached.deferred && fallbackImage)) {
+  const usable = (mode) => mode && !mode.blocked && !(mode.deferred && (fallbackImage || allowPull));
+  if (usable(cached)) {
     return cached;
   }
-  const inflightKey = cached?.deferred ? `${key}|${fallbackImage}` : key;
-  if (inflight.has(inflightKey)) {
-    const shared = await inflight.get(inflightKey);
-    if (!(shared.deferred && fallbackImage)) {
+  if (inflight.has(key)) {
+    const shared = await inflight.get(key);
+    if (usable(shared) || (!fallbackImage && !allowPull)) {
       return shared;
     }
   }
   const run = (async () => {
-    let mode = cached?.deferred ? cached : await probe({ docker, runtime, ...rest });
+    let mode = await probe({ docker, runtime, allowPull, timeouts, ...rest });
     if (mode.deferred && fallbackImage) {
-      mode = await probe({ docker, runtime, image: fallbackImage, ...rest });
+      mode = await probe({ docker, runtime, image: fallbackImage, timeouts, ...rest });
     }
     mode = { ...mode, key };
-    cache.set(key, mode);
-    console.log(
-      `Container user for ${key}: ${mode.blocked ? "blocked" : mode.deferred ? "deferred" : mode.user}` +
-        ` (${mode.mode}${mode.source ? `, ${mode.source}` : ""})`,
-      mode.history || []
-    );
+    if (!mode.blocked && !(mode.deferred && mode.source === "busybox-not-pulled")) {
+      cache.set(key, mode);
+    } else {
+      cache.delete(key);
+    }
+    if (process.env.NODE_ENV !== "test") {
+      console.log(
+        `Container user for ${key}: ${mode.blocked ? "blocked" : mode.deferred ? "deferred" : mode.user}` +
+          ` (${mode.mode}${mode.source ? `, ${mode.source}` : ""})`,
+        mode.history || []
+      );
+    }
     return mode;
   })();
-  inflight.set(inflightKey, run);
+  inflight.set(key, run);
   try {
     return await run;
   } finally {
-    inflight.delete(inflightKey);
+    if (inflight.get(key) === run) {
+      inflight.delete(key);
+    }
   }
 }
 
@@ -430,8 +581,6 @@ function createUserLock(resolve) {
           }
           return mode;
         });
-        // Allow a retry on a later run if this one failed.
-        promise.catch(() => {});
       }
       return promise;
     },
@@ -439,6 +588,7 @@ function createUserLock(resolve) {
 }
 
 module.exports = {
+  DEFAULT_TIMEOUTS,
   OUTCOME,
   PROBE_IMAGE,
   ROOT_USER,
@@ -452,4 +602,6 @@ module.exports = {
   probeAttempts,
   probeContainerUser,
   skipProbeReason,
+  sweepStaleProbeDirs,
+  withTimeout,
 };

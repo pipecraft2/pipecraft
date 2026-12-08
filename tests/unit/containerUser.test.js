@@ -2,6 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const {
@@ -16,8 +17,28 @@ const {
   ensureContainerUser,
   probeContainerUser,
   skipProbeReason,
+  sweepStaleProbeDirs,
 } = require("../../src/utils/containerUser");
-const { buildCreateConfig } = require("../../src/utils/containerLaunch");
+const {
+  buildCreateConfig,
+  classifyRunEnd,
+  launchContainer,
+  resetInitSupportForTests,
+  stopAndRemoveContainer,
+} = require("../../src/utils/containerLaunch");
+
+// Probe folders go to a scratch area, never the real home directory.
+const scratchRoots = [];
+process.on("exit", () => scratchRoots.forEach((r) => fs.rmSync(r, { recursive: true, force: true })));
+function scratchBases() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pc-unit-"));
+  scratchRoots.push(root);
+  const hidden = path.join(root, ".cache", "pipecraft");
+  const visible = path.join(root, "home");
+  fs.mkdirSync(visible, { recursive: true });
+  return { root, probeBases: { hidden: [hidden], visible: [visible] }, hidden, visible };
+}
+const FAST = { pullMs: 50, attemptMs: 50, engineMs: 50 };
 
 const UID = 1000;
 const GID = 1000;
@@ -43,7 +64,6 @@ test("classifyOutcome", () => {
   assert.equal(classifyOutcome({ fileUid: 0, hostUid: 1000 }), OUTCOME.FOREIGN);
   assert.equal(classifyOutcome({ fileUid: 100999, hostUid: 1000 }), OUTCOME.FOREIGN);
   assert.equal(classifyOutcome({ fileUid: null, hostUid: 1000 }), OUTCOME.DENIED);
-  assert.equal(classifyOutcome({ error: new Error("x"), hostUid: 1000 }), OUTCOME.ERROR);
 });
 
 test("rootful Docker/Podman on Linux: host user owns the file -> uid:gid, one attempt", async () => {
@@ -117,12 +137,15 @@ test("Windows/macOS hosts and remote engines skip the probe and use 0:0", async 
 // Fake dockerode: the "container" writes the probe file on the host when
 // `writes(createConfig)` says so. Files are created by this process, so they
 // are owned by the current UID, which the test passes as the host UID.
-function fakeDocker({ writes, hasImage = true, canPull = true, version = "5.4.2" }) {
+function fakeDocker({ writes, hasImage = true, canPull = true, version = "5.4.2", hangWait = false, hangPull = false, failCreate = null }) {
   const created = [];
   const pulls = [];
+  const removed = [];
   return {
     created,
     pulls,
+    removed,
+    getContainer: (name) => ({ remove: async () => removed.push(name) }),
     version: async () => ({ Version: version }),
     getImage: () => ({
       inspect: async () => {
@@ -132,24 +155,29 @@ function fakeDocker({ writes, hasImage = true, canPull = true, version = "5.4.2"
     }),
     pull: (image, cb) => {
       pulls.push(image);
+      if (hangPull) return undefined;
       if (!canPull) return cb(new Error("network unreachable"));
       cb(null, {});
     },
     modem: { followProgress: (stream, done) => done(null) },
     createContainer: async (config) => {
       created.push(config);
+      if (failCreate && failCreate(config)) {
+        throw new Error("bind source path does not exist");
+      }
       const [hostDir, containerDir] = config.HostConfig.Binds[0].split(":");
       const target = config.Cmd[0].split(" > ")[1];
       return {
         start: async () => {},
         wait: async () => {
+          if (hangWait) return new Promise(() => {});
           if (writes(config)) {
             fs.writeFileSync(path.join(hostDir, path.relative(containerDir, target)), "x");
             return { StatusCode: 0 };
           }
           return { StatusCode: 1 };
         },
-        remove: async () => {},
+        remove: async () => removed.push(config.name),
       };
     },
   };
@@ -165,6 +193,7 @@ test("probeContainerUser end to end with a fake rootless engine", { skip: proces
     platform: "linux",
     ids: realIds(),
     prepareBinds: (binds) => binds.map((b) => `${b}:Z`),
+    probeBases: scratchBases().probeBases,
   });
   assert.equal(mode.user, "0:0");
   assert.equal(mode.image, PROBE_IMAGE);
@@ -183,6 +212,7 @@ test("probeContainerUser end to end with a fake rootful engine", { skip: process
     platform: "linux",
     ids,
     prepareBinds: (b) => b,
+    probeBases: scratchBases().probeBases,
   });
   assert.equal(mode.user, `${ids.uid}:${ids.gid}`);
   assert.equal(docker.created.length, 1);
@@ -192,7 +222,7 @@ test("offline: busybox missing -> deferred, then probed with the workflow image"
   clearContainerUserCache();
   const docker = fakeDocker({ hasImage: false, canPull: false, writes: (c) => c.User === "0:0" });
   const runtime = { engine: "podman", options: { socketPath: "/tmp/offline.sock" } };
-  const common = { docker, runtime, platform: "linux", ids: realIds(), prepareBinds: (b) => b };
+  const common = { docker, runtime, platform: "linux", ids: realIds(), prepareBinds: (b) => b, probeBases: scratchBases().probeBases };
 
   const deferred = await ensureContainerUser(common);
   assert.equal(deferred.deferred, true);
@@ -251,6 +281,7 @@ test("applyUserMode / buildCreateConfig always set User; HOME only for non-root"
   assert.equal(a.HostConfig.UsernsMode, undefined);
   assert.deepEqual(a.HostConfig.Binds, ["/h:/input"]);
   assert.equal(a.HostConfig.Memory, 1);
+  assert.equal(a.HostConfig.Init, true, "init forwards SIGTERM to the workflow script");
 
   const b = buildCreateConfig(spec, root);
   assert.equal(b.User, "0:0");
@@ -281,4 +312,231 @@ test("createUserLock resolves once per run and surfaces blocked/deferred modes",
   await assert.rejects(blocked.get("x"), /nope/);
   const deferred = createUserLock(async () => ({ deferred: true }));
   await assert.rejects(deferred.get("x"), /Could not determine/);
+});
+
+// ---- review fixes -----------------------------------------------------------
+
+test("blocked results are not cached: the next call re-probes (B1)", async () => {
+  clearContainerUserCache();
+  let probes = 0;
+  const probe = async () => {
+    probes += 1;
+    if (probes === 1) {
+      return { user: null, blocked: true, error: "engine hiccup", history: [{ outcome: OUTCOME.ERROR }] };
+    }
+    return { user: "0:0", usernsHost: false, mode: "root", blocked: false, history: [] };
+  };
+  const docker = { version: async () => ({ Version: "5.4.2" }) };
+  const runtime = { engine: "podman", options: { socketPath: "/tmp/b1.sock" } };
+  const first = await ensureContainerUser({ docker, runtime, probe });
+  assert.equal(first.blocked, true);
+  const second = await ensureContainerUser({ docker, runtime, probe });
+  assert.equal(second.blocked, false);
+  assert.equal(second.user, "0:0");
+  assert.equal(probes, 2);
+  await ensureContainerUser({ docker, runtime, probe });
+  assert.equal(probes, 2, "good results stay cached");
+});
+
+test("a hung probe container times out, is force-removed, and leaves no probe dirs (S1)", { skip: process.platform === "win32" }, async () => {
+  const bases = scratchBases();
+  const docker = fakeDocker({ writes: () => true, hangWait: true });
+  const started = Date.now();
+  const mode = await probeContainerUser({
+    docker,
+    runtime: { engine: "docker", options: { socketPath: "/var/run/docker.sock" } },
+    platform: "linux",
+    ids: realIds(),
+    prepareBinds: (b) => b,
+    probeBases: bases.probeBases,
+    timeouts: FAST,
+  });
+  assert.ok(Date.now() - started < 5000);
+  assert.equal(mode.blocked, true);
+  assert.ok(mode.history.every((h) => h.outcome === OUTCOME.ERROR));
+  assert.match(mode.history[0].detail, /timed out/);
+  // 3 attempts in the hidden dir + 3 in the visible retry dir, all removed.
+  assert.equal(docker.created.length, 6);
+  assert.deepEqual(new Set(docker.removed), new Set(docker.created.map((c) => c.name)));
+  assert.deepEqual(fs.readdirSync(bases.hidden), []);
+  assert.deepEqual(fs.readdirSync(bases.visible), []);
+  assert.match(mode.error, /could not run its small test container/);
+});
+
+test("busybox pull timeout -> deferred, then the workflow image is probed (S1)", { skip: process.platform === "win32" }, async () => {
+  clearContainerUserCache();
+  const docker = fakeDocker({ hasImage: false, hangPull: true, writes: (c) => c.User === "0:0" });
+  const runtime = { engine: "podman", options: { socketPath: "/tmp/pull-timeout.sock" } };
+  const mode = await ensureContainerUser({
+    docker,
+    runtime,
+    fallbackImage: "pipecraft/fastp:0.23.2-pc1.2.0",
+    platform: "linux",
+    ids: realIds(),
+    prepareBinds: (b) => b,
+    probeBases: scratchBases().probeBases,
+    timeouts: FAST,
+  });
+  assert.equal(mode.user, "0:0");
+  assert.equal(docker.pulls.length, 1);
+  assert.ok(docker.created.every((c) => c.Image === "pipecraft/fastp:0.23.2-pc1.2.0"));
+});
+
+test("background probe never pulls busybox and caches nothing when it is missing (N5)", { skip: process.platform === "win32" }, async () => {
+  clearContainerUserCache();
+  const docker = fakeDocker({ hasImage: false, writes: (c) => c.User === "0:0" });
+  const runtime = { engine: "podman", options: { socketPath: "/tmp/background.sock" } };
+  const common = { docker, runtime, platform: "linux", ids: realIds(), prepareBinds: (b) => b, probeBases: scratchBases().probeBases };
+  const background = await ensureContainerUser({ ...common, allowPull: false });
+  assert.equal(background.deferred, true);
+  assert.equal(docker.pulls.length, 0);
+  assert.equal(docker.created.length, 0);
+  const run = await ensureContainerUser({ ...common, fallbackImage: "img" });
+  assert.equal(run.user, "0:0");
+  assert.equal(docker.pulls.length, 1, "the run pulls busybox");
+});
+
+test("all attempts erroring in the hidden dir retries once in a visible $HOME dir (S4)", { skip: process.platform === "win32" }, async () => {
+  const bases = scratchBases();
+  // Like snap Docker: hidden paths are invisible to the engine.
+  const docker = fakeDocker({
+    writes: (c) => c.User === "0:0",
+    failCreate: (c) => c.HostConfig.Binds[0].includes(`${path.sep}.cache${path.sep}`),
+  });
+  const mode = await probeContainerUser({
+    docker,
+    runtime: { engine: "docker", options: { socketPath: "/var/snap/docker/docker.sock" } },
+    platform: "linux",
+    ids: realIds(),
+    prepareBinds: (b) => b,
+    probeBases: bases.probeBases,
+  });
+  assert.equal(mode.blocked, false);
+  assert.equal(mode.user, "0:0");
+  assert.ok(mode.probeDir.startsWith(path.join(bases.visible, "pipecraft-probe-tmp-")));
+  assert.equal(mode.history.filter((h) => h.outcome === OUTCOME.ERROR).length, 3);
+  assert.deepEqual(fs.readdirSync(bases.visible), [], "visible probe dir removed again");
+});
+
+test("engine identity is part of the cache key (N4)", async () => {
+  clearContainerUserCache();
+  let probes = 0;
+  const probe = async () => {
+    probes += 1;
+    return { user: "0:0", blocked: false, history: [] };
+  };
+  const runtime = { engine: "docker", options: { socketPath: "/var/run/docker.sock" } };
+  const make = (security) => ({ version: async () => ({ Version: "27.0" }), info: async () => ({ ID: String(Math.random()), SecurityOptions: security }) });
+  await ensureContainerUser({ docker: make(["name=seccomp"]), runtime, probe });
+  await ensureContainerUser({ docker: make(["name=seccomp"]), runtime, probe });
+  assert.equal(probes, 1);
+  await ensureContainerUser({ docker: make(["name=seccomp", "name=userns"]), runtime, probe });
+  assert.equal(probes, 2, "turning on userns-remap re-probes");
+});
+
+test("stale probe dirs older than an hour are swept (N2)", () => {
+  const bases = scratchBases();
+  fs.mkdirSync(bases.hidden, { recursive: true });
+  const old = path.join(bases.hidden, "user-probe-old");
+  const fresh = path.join(bases.hidden, "user-probe-fresh");
+  const other = path.join(bases.hidden, "keep-me");
+  [old, fresh, other].forEach((d) => fs.mkdirSync(d));
+  const twoHoursAgo = (Date.now() - 2 * 3600 * 1000) / 1000;
+  fs.utimesSync(old, twoHoursAgo, twoHoursAgo);
+  fs.utimesSync(other, twoHoursAgo, twoHoursAgo);
+  sweepStaleProbeDirs([bases.hidden]);
+  assert.deepEqual(fs.readdirSync(bases.hidden).sort(), ["keep-me", "user-probe-fresh"]);
+});
+
+function fakeContainer({ stopError, removeErrors = [] } = {}) {
+  const calls = [];
+  return {
+    calls,
+    stop: async (opts) => {
+      calls.push(["stop", opts]);
+      if (stopError) throw stopError;
+    },
+    remove: async (opts) => {
+      calls.push(["remove", opts]);
+      const err = removeErrors.shift();
+      if (err) throw err;
+    },
+  };
+}
+const httpError = (code, message) => Object.assign(new Error(`(HTTP code ${code}) ${message}`), { statusCode: code });
+
+test("stopAndRemoveContainer: graceful stop, then remove; force only when needed (N1)", async () => {
+  const normal = fakeContainer();
+  await stopAndRemoveContainer(normal, 7);
+  assert.deepEqual(normal.calls, [["stop", { t: 7 }], ["remove", { v: true }]]);
+
+  const alreadyStopped = fakeContainer({ stopError: httpError(304, "container already stopped") });
+  await stopAndRemoveContainer(alreadyStopped);
+  assert.deepEqual(alreadyStopped.calls.map((c) => c[0]), ["stop", "remove"]);
+
+  const stillRunning = fakeContainer({
+    stopError: httpError(500, "stop failed"),
+    removeErrors: [httpError(409, "cannot remove container: container is running")],
+  });
+  await stopAndRemoveContainer(stillRunning);
+  assert.deepEqual(stillRunning.calls[2], ["remove", { v: true, force: true }], "running container is force-removed");
+
+  const inProgress = fakeContainer({ removeErrors: [httpError(409, "removal of container x is already in progress")] });
+  await stopAndRemoveContainer(inProgress);
+  assert.equal(inProgress.calls.length, 2, "no force when a removal is already running");
+
+  const gone = fakeContainer({ stopError: httpError(404, "no such container"), removeErrors: [httpError(404, "no such container")] });
+  await stopAndRemoveContainer(gone);
+  assert.equal(gone.calls.length, 2);
+});
+
+test("classifyRunEnd: a requested stop is 'stopped' whatever the exit code (S3)", () => {
+  for (const statusCode of [0, 1, 130, 137, 143]) {
+    assert.equal(classifyRunEnd({ stopRequested: true, statusCode }), "stopped");
+  }
+  assert.equal(classifyRunEnd({ statusCode: 0 }), "success");
+  assert.equal(classifyRunEnd({ statusCode: 137 }), "error", "OOM kill without Stop is an error");
+  assert.equal(classifyRunEnd({ statusCode: 143 }), "error");
+  assert.equal(classifyRunEnd({ statusCode: 0, error: new Error("x") }), "error");
+});
+
+test("launchContainer retries without Init when the engine has no init binary (S2)", async () => {
+  resetInitSupportForTests();
+  const { PassThrough } = require("stream");
+  const configs = [];
+  const docker = {
+    createContainer: async (config) => {
+      configs.push(config);
+      const attach = new PassThrough();
+      return {
+        modem: { demuxStream: () => {} },
+        attach: async () => attach,
+        start: async () => {
+          if (config.HostConfig.Init) {
+            throw new Error('(HTTP code 500) exec: "docker-init": executable file not found in $PATH');
+          }
+        },
+        wait: async () => {
+          attach.end();
+          return { StatusCode: 0 };
+        },
+        stop: async () => {},
+        remove: async () => {},
+      };
+    },
+  };
+  const handleStreams = (o, e) => {
+    o.end();
+    e.end();
+    return Promise.resolve({ stdout: "ok", stderr: "" });
+  };
+  const spec = { imageName: "img", containerName: "c", binds: [] };
+  const userMode = { user: "0:0", blocked: false };
+  const result = await launchContainer(docker, spec, { userMode, handleStreams });
+  assert.equal(result.StatusCode, 0);
+  assert.deepEqual(configs.map((c) => Boolean(c.HostConfig.Init)), [true, false]);
+  await launchContainer(docker, spec, { userMode, handleStreams });
+  assert.equal(configs.length, 3, "Init is skipped for the rest of the session");
+  assert.equal(configs[2].HostConfig.Init, undefined);
+  resetInitSupportForTests();
 });
