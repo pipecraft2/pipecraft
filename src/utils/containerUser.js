@@ -113,16 +113,6 @@ async function runAttempt({ docker, attempt, dir, uid, prepareBinds, label, stat
   }
 }
 
-/** Force-remove every container this probe labelled, however far it got. */
-async function sweepProbeContainers(docker, label) {
-  try {
-    const list = await docker.listContainers({ all: true, filters: { label: [`pipecraft.probe=${label}`] } });
-    await Promise.all(list.map((c) => docker.getContainer(c.Id).remove({ v: true, force: true }).catch(() => {})));
-  } catch {
-    // engine gone: nothing more to do
-  }
-}
-
 /**
  * Measure the container user for one engine. Never throws.
  * Returns `{ user, usernsHost, mode, history? , warning? }` or `{ blocked: true, error }`.
@@ -179,7 +169,8 @@ async function probeContainerUser({
   } finally {
     clearTimeout(timer);
     state.aborted = true;
-    await sweepProbeContainers(docker, label);
+    // Every container this probe labelled, however far it got.
+    await require("./containerLaunch").sweepByLabel(docker, `pipecraft.probe=${label}`);
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
   }
 }

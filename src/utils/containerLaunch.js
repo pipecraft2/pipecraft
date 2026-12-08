@@ -14,6 +14,9 @@ const { engineId, getCachedRuntime } = require("./containerRuntime");
 const { AMD64, qualify } = require("./images");
 
 const STOP_TIMEOUT_SECONDS = 10;
+// Every workflow container carries it, so leftovers can be found and only
+// PipeCraft's own containers are ever removed by name.
+const APP_LABEL = "pipecraft.app";
 const initUnsupportedEngines = new Set();
 
 const errorText = (err) => String(err?.json?.message || err?.message || err || "");
@@ -38,6 +41,17 @@ async function stopAndRemoveContainer(container, timeout = STOP_TIMEOUT_SECONDS)
   }
 }
 
+/** Force-remove containers labelled `label` ("key=value"); `stoppedOnly` spares running ones. */
+async function sweepByLabel(docker, label, { stoppedOnly = false } = {}) {
+  try {
+    const list = await docker.listContainers({ all: true, filters: { label: [label] } });
+    const doomed = list.filter((c) => !stoppedOnly || c.State !== "running");
+    await Promise.all(doomed.map((c) => docker.getContainer(c.Id).remove({ v: true, force: true }).catch(() => {})));
+  } catch {
+    // engine gone: nothing more to do
+  }
+}
+
 /** Build the dockerode create config. Pure; exported for tests. */
 function buildCreateConfig(spec, userMode, { init = true } = {}) {
   const { imageName, containerName, command, env = [], binds = [], workingDir, hostConfig = {} } = spec;
@@ -45,6 +59,7 @@ function buildCreateConfig(spec, userMode, { init = true } = {}) {
     {
       Image: qualify(imageName),
       name: containerName,
+      Labels: { [APP_LABEL]: "1" },
       Tty: false,
       AttachStdout: true,
       AttachStderr: true,
@@ -172,6 +187,7 @@ function resetInitSupportForTests() {
 }
 
 module.exports = {
+  APP_LABEL,
   buildCreateConfig,
   classifyRunEnd,
   collectStreams,
@@ -179,4 +195,5 @@ module.exports = {
   launchContainer,
   resetInitSupportForTests,
   stopAndRemoveContainer,
+  sweepByLabel,
 };

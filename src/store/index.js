@@ -24,7 +24,7 @@ import {
 } from "../utils/containerRuntime";
 import { getWorkflowConfigPath } from "../utils/scriptsPath";
 import { ensureContainerUser } from "../utils/containerUser";
-import { collectStreams, launchContainer } from "../utils/containerLaunch";
+import { APP_LABEL, collectStreams, launchContainer, sweepByLabel } from "../utils/containerLaunch";
 import { AMD64, OPTIMOTU_IMAGE, ensureImage } from "../utils/images";
 var _ = require("lodash");
 const Swal = require("sweetalert2");
@@ -7143,20 +7143,22 @@ export default new Vuex.Store({
         }
       );
     },
-    async clearContainerConflicts(_, Hostname) {
-      console.log(Hostname);
-      const docker = getDocker()
-      let container = docker.getContainer(Hostname);
-      let nameConflicts = await container
-        .remove({ force: true })
-        .then(async () => {
-          return "Removed conflicting duplicate container";
-        })
-        .catch(() => {
-          return "No conflicting container names";
-        });
-      console.log(nameConflicts);
-      return nameConflicts;
+    // Free the name for a new container. Removes PipeCraft's own container
+    // (labelled, or a stopped one from an older version); never a running
+    // container that PipeCraft did not start.
+    async clearContainerConflicts(_, name) {
+      const container = getDocker().getContainer(name);
+      const info = await container.inspect().catch((error) => {
+        if (error?.statusCode === 404) return null;
+        throw error;
+      });
+      if (!info) return;
+      if (info.State?.Running && info.Config?.Labels?.[APP_LABEL] !== "1") {
+        throw new Error(`A running container named "${name}" was not started by PipeCraft. Stop or rename it, then start again.`);
+      }
+      await container.remove({ v: true, force: true }).catch((error) => {
+        if (error?.statusCode !== 404) throw error;
+      });
     },
     async generateOptimOTUYamlConfig({state}) {
       try {// Set default values
@@ -7397,6 +7399,10 @@ export default new Vuex.Store({
           [connected.engine]: true,
         });
         await dispatch("fetchDockerInfo");
+        // Leftovers of earlier runs (e.g. the app was killed mid-run).
+        if (!state.workflowRunCount) {
+          sweepByLabel(getDocker(connected), `${APP_LABEL}=1`, { stoppedOnly: true });
+        }
         // Measure the container user for this engine in the background (cached
         // per engine, so switching back does not re-probe). Runs await it.
         dispatch("resolveContainerUser", { quiet: true }).catch((err) =>
