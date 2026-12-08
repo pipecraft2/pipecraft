@@ -11,6 +11,7 @@ const net = require("net");
 const os = require("os");
 const path = require("path");
 const { promisify } = require("util");
+const hostInfo = require("./hostInfo");
 
 const execFileAsync = promisify(execFile);
 
@@ -325,19 +326,8 @@ function pathLooksUsable(candidate) {
   }
 }
 
-function currentUid() {
-  try {
-    if (typeof process.getuid === "function") {
-      return process.getuid();
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 function isRootUser() {
-  return currentUid() === 0;
+  return hostInfo.uid === 0;
 }
 
 // Rootless Podman socket for the current Linux user (not /run/podman/...).
@@ -346,9 +336,8 @@ function defaultRootlessPodmanSocket() {
   if (xdg) {
     return path.join(xdg, "podman", "podman.sock");
   }
-  const uid = currentUid();
-  if (uid != null) {
-    return path.join("/run/user", String(uid), "podman", "podman.sock");
+  if (hostInfo.uid != null) {
+    return path.join("/run/user", String(hostInfo.uid), "podman", "podman.sock");
   }
   return null;
 }

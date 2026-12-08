@@ -121,7 +121,7 @@ async function probeContainerUser({
   docker,
   runtime,
   platform = process.platform,
-  ids = { uid: process.getuid?.(), gid: process.getgid?.() },
+  ids = { uid: require("./hostInfo").uid, gid: require("./hostInfo").gid },
   prepareBinds = (binds) => require("./containerRuntime").prepareBindMounts(binds),
   baseDir = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "pipecraft"),
   timeoutMs = PROBE_TIMEOUT_MS,

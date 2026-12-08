@@ -212,12 +212,12 @@
 <script>
 const { exec, execFile } = require("child_process");
 const fs = require("fs");
-import os from "os";
+import hostInfo from "../utils/hostInfo";
 import { mapState, mapGetters } from "vuex";
 import { applyPodmanMachineResources, dockerDesktopWindowsExe, writeWslResourceConfig } from "../utils/containerRuntime";
 import { getCacheRoot, listCacheEntries, removeCacheEntries } from "../utils/dbCache";
-const CPU = os.cpus().length;
-const MEM = Number((os.totalmem() / 1024 ** 3).toFixed(0));
+const CPU = hostInfo.cpus;
+const MEM = Number((hostInfo.memBytes / 1024 ** 3).toFixed(0));
 const Swal = require("sweetalert2");
 
 const CACHE_STATUS = {
@@ -277,7 +277,7 @@ export default {
       return this.selectedEngine;
     },
     showApplyRestart() {
-      return this.$store.state.OStype !== "Linux";
+      return hostInfo.platform !== "linux";
     },
     resourceHint() {
       if (!this.isDockerActive) return "Start an engine to change limits.";
@@ -450,11 +450,11 @@ export default {
         this.restartPodmanMachine();
         return;
       }
-      if (this.$store.state.OStype === "Darwin") {
+      if (hostInfo.platform === "darwin") {
         this.restartDockerMacOS();
         return;
       }
-      if (this.$store.state.OStype === "Windows_NT") {
+      if (hostInfo.platform === "win32") {
         this.restartDockerWin();
       }
     },
@@ -617,7 +617,7 @@ export default {
       console.log("in development");
     },
     async restartPodmanMachine() {
-      const isWindows = this.$store.state.OStype === "Windows_NT";
+      const isWindows = hostInfo.platform === "win32";
       try {
         const confirmation = await Swal.fire({
           title: "Warning: Podman Machine Restart Required",

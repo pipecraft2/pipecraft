@@ -42,9 +42,8 @@ import { mapState, mapGetters } from "vuex";
 import { stringify } from "envfile";
 import cloneDeep from 'lodash/cloneDeep';
 import { getServiceScriptsPath, getWorkflowConfigPath, applyNextItsChimeraParams } from "../utils/scriptsPath";
-import { buildFileBinds, containerPathsByInput } from "../utils/fileMounts";
+import { bind, buildFileBinds, containerPathsByInput } from "../utils/fileMounts";
 import { prepareDbCacheBind } from "../utils/dbCache";
-import { prepareBindMounts, applyEngineHostConfig } from "../utils/containerRuntime";
 import { createUserLock } from "../utils/containerUser";
 import { classifyRunEnd } from "../utils/containerLaunch";
 import { IMAGES } from "../utils/images";
@@ -332,19 +331,15 @@ export default {
           serviceName: step.serviceName,
           parseLog: true,
           afterStep: (runResult) => this.applyStepLog(runResult.stdout),
-          buildSpec: async () => {
-            const dockerProps = await this.getDockerProps(step, workflowName);
+          buildSpec: () => {
             let scriptName = step.scriptName;
             if (typeof scriptName === "object") {
               scriptName = scriptName[this.$store.state.data.dada2mode];
             }
             return {
               imageName: step.imageName,
-              containerName: dockerProps.name,
               command: ["bash", "-c", `bash /scripts/${scriptName}`],
-              env: dockerProps.Env,
-              binds: dockerProps.HostConfig.Binds,
-              workingDir: dockerProps.WorkingDir,
+              ...this.getDockerProps(step, workflowName),
             };
           },
         }));
@@ -355,17 +350,11 @@ export default {
         const selectedStep = this.findSelectedService(i);
         return {
           serviceName: selectedStep.serviceName,
-          buildSpec: async () => {
-            const dockerProps = await this.getDockerProps(selectedStep);
-            return {
-              imageName: selectedStep.imageName,
-              containerName: dockerProps.name,
-              command: ["bash", "-c", `bash /scripts/${selectedStep.scriptName}`],
-              env: dockerProps.Env,
-              binds: dockerProps.HostConfig.Binds,
-              workingDir: dockerProps.WorkingDir,
-            };
-          },
+          buildSpec: () => ({
+            imageName: selectedStep.imageName,
+            command: ["bash", "-c", `bash /scripts/${selectedStep.scriptName}`],
+            ...this.getDockerProps(selectedStep),
+          }),
         };
       });
     },
@@ -389,8 +378,6 @@ export default {
               "LANG=C.UTF-8",
               "LC_ALL=C.UTF-8",
               "LC_CTYPE=C.UTF-8",
-              `HOST_OS=${this.$store.state.systemSpecs.os}`,
-              `HOST_ARCH=${this.$store.state.systemSpecs.architecture}`,
               `rawFilesDir=${path.basename(this.$store.state.inputDir)}`,
               "R_CLI_NUM_COLORS=0",
               "R_CLI_NO_COLORS=true",
@@ -415,8 +402,6 @@ export default {
             containerName: "funbaront",
             command: ["/bin/bash", "-c", "bash /scripts/submodules/FunBarONT_Pipeline.sh"],
             env: [
-              `HOST_OS=${this.$store.state.systemSpecs.os}`,
-              `HOST_ARCH=${this.$store.state.systemSpecs.architecture}`,
               `rawFilesDir=${path.basename(this.$store.state.inputDir)}`,
             ],
             binds: this.getFunBarONTBinds(),
@@ -441,40 +426,23 @@ export default {
             step.extraInputs = step.extraInputs.concat(
               this.$store.state.NextITS[1].extraInputs
             );
-            const props = this.createParamsFile(step);
             return {
               imageName: IMAGES.nextits,
-              containerName: "Step_1",
               command: ["bash", "-c", "bash /scripts/NextITS_Pipeline.sh"],
-              env: props.Env,
-              binds: props.HostConfig.Binds,
-              workingDir: props.WorkingDir,
+              ...this.createParamsFile(step),
             };
           },
         },
       ];
     },
 
-    async getDockerProps(step, workflowName) {
-      const Hostname = step.serviceName.replaceAll(" ", "_");
-      const WorkingDir = this.$store.state.workingDir;
-      const envVariables = this.createCustomVariableObj(
-        step,
-        workflowName || this.$route.params.workflowName
-      );
-      const Binds = this.getBinds_c(step, this.$store.state.inputDir);
+    // Step env, binds and working dir; engine settings are added at launch.
+    getDockerProps(step, workflowName) {
       return {
-        Tty: false,
-        WorkingDir: WorkingDir,
-        name: Hostname,
-        platform: "linux/amd64",
-        Volumes: {},
-        HostConfig: applyEngineHostConfig({
-          Binds: Binds,
-          Memory: this.$store.state.dockerInfo.MemTotal,
-          NanoCpus: Math.round(Number(this.$store.state.dockerInfo.NCPU) * 1e9)
-        }),
-        Env: [...envVariables],
+        containerName: step.serviceName.replaceAll(" ", "_"),
+        workingDir: this.$store.state.workingDir,
+        env: this.createCustomVariableObj(step, workflowName || this.$route.params.workflowName),
+        binds: this.getBinds_c(step, this.$store.state.inputDir),
       };
     },
 
@@ -578,12 +546,9 @@ export default {
         }
         envVariables.push(stringify(varObj).replace(/(\r\n|\n|\r)/gm, ""));
       });
+      // cores, memoryBytes, fileFormat, readType: base env (store runContainer).
       let dataInfo = {
-        cores: this.$store.getters.containerResources.NCPU,
-        memoryBytes: this.$store.getters.containerResources.MemTotal,
         workingDir: this.$store.state.workingDir,
-        fileFormat: this.$store.state.data.fileFormat,
-        readType: this.$store.state.data.readType,
         debugger: this.$store.state.data.debugger,
         dada2mode: this.$store.state.data.dada2mode,
         pipeline: this.$store.state.data.pipeline,
@@ -607,7 +572,7 @@ export default {
       const inputs = element.Inputs.concat(element.extraInputs);
       const isHidden = this.$store.getters.check_depends_on;
       const binds = [
-        `${scriptsPath}:/scripts`,
+        `${scriptsPath}:/scripts:ro`,
         `${Input}:/input`,
         ...buildFileBinds(inputs, isHidden, element.scriptName),
       ];
@@ -622,7 +587,7 @@ export default {
       const runsDir = this.$store.state.inputDir;
       let binds = [
         `${slash(getWorkflowConfigPath("pipeline_options.yaml"))}:/workflow_configs/pipeline_options.yaml:ro`,
-        `${scriptsPath}:/scripts`,
+        `${scriptsPath}:/scripts:ro`,
         `${runsDir}:/optimotu_targets/sequences`,
         `${runsDir}:/optimotu_targets/sequences/01_raw:rw`,
       ];
@@ -634,13 +599,13 @@ export default {
             const correctedPath = path.dirname(slash(input.value));
 
             if (input.name === "custom_sample_table") {
-              binds.push(`${correctedPath}:/optimotu_targets/custom_sample_tables`);
+              binds.push(bind(correctedPath, "/optimotu_targets/custom_sample_tables", { mustExist: true }));
             }
             else if (input.name === "positive_control") {
-              binds.push(`${correctedPath}:/optimotu_targets/positive_control`);
+              binds.push(bind(correctedPath, "/optimotu_targets/positive_control", { mustExist: true }));
             }
             else if (input.name === "spike_in") {
-              binds.push(`${correctedPath}:/optimotu_targets/spike_in`);
+              binds.push(bind(correctedPath, "/optimotu_targets/spike_in", { mustExist: true }));
             }
           }
           if (input.name === "cluster_thresholds" &&
@@ -694,7 +659,7 @@ export default {
       return [
         `${workDir}:/Input:rw`,
         `${workDir}:/sequences:rw`,
-        `${slash(databaseFile)}:/database/database.fasta:ro`,
+        bind(slash(databaseFile), "/database/database.fasta", { ro: true, mustExist: true }),
         `${configPath}:/workflow_configs/FunBarONTConfig.json:ro`,
         `${scriptDir}:/scripts:ro`
       ];
@@ -729,27 +694,14 @@ export default {
       );
     },
     createParamsFile(step) {
-      let Hostname = step.serviceName.replaceAll(" ", "_");
-      let WorkingDir = "/";
-      let envVariables = this.createCustomVariableObj(step);
-      let Binds = this.getBinds_c(step, this.$store.state.inputDir);
-      Binds.unshift(
+      const env = this.createCustomVariableObj(step);
+      const binds = this.getBinds_c(step, this.$store.state.inputDir).map((b) =>
+        b.replace(/:\/input(:|$)/, ":/Input$1")
+      );
+      binds.unshift(
         `${slash(getWorkflowConfigPath("NextFlowConfig.json"))}:/workflow_configs/NextFlowConfig.json:ro`
       );
-      Binds = prepareBindMounts(Binds.map(b => b.replace(/:\/input(:|$)/, ':/Input$1')));
-      return {
-        Tty: false,
-        WorkingDir: WorkingDir,
-        name: Hostname,
-        platform: "linux/amd64",
-        Volumes: {},
-        HostConfig: applyEngineHostConfig({
-          Binds: Binds,
-          Memory: this.$store.state.dockerInfo.MemTotal,
-          NanoCpus: Math.round(Number(this.$store.state.dockerInfo.NCPU) * 1e9)
-        }),
-        Env: [...envVariables],
-      };
+      return { containerName: step.serviceName.replaceAll(" ", "_"), workingDir: "/", env, binds };
     },
     sanitizeNextITSLog(chunk) {
       const escChar = String.fromCharCode(27);

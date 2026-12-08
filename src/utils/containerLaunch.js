@@ -10,7 +10,7 @@
  */
 const { PassThrough } = require("stream");
 const { applyUserMode } = require("./containerUser");
-const { engineId, getCachedRuntime } = require("./containerRuntime");
+const { applyEngineHostConfig, engineId, getCachedRuntime, prepareBindMounts } = require("./containerRuntime");
 const { AMD64, qualify } = require("./images");
 
 const STOP_TIMEOUT_SECONDS = 10;
@@ -52,7 +52,7 @@ async function sweepByLabel(docker, label, { stoppedOnly = false } = {}) {
   }
 }
 
-/** Build the dockerode create config. Pure; exported for tests. */
+/** Build the dockerode create config; the only place engine-specific bind/HostConfig fixes are applied. */
 function buildCreateConfig(spec, userMode, { init = true } = {}) {
   const { imageName, containerName, command, env = [], binds = [], workingDir, hostConfig = {} } = spec;
   return applyUserMode(
@@ -65,7 +65,7 @@ function buildCreateConfig(spec, userMode, { init = true } = {}) {
       AttachStderr: true,
       platform: AMD64, // dockerode sends create options as the query too; Docker reads lowercase "platform"
       Env: env,
-      HostConfig: { ...hostConfig, Binds: binds, ...(init ? { Init: true } : {}) },
+      HostConfig: { ...applyEngineHostConfig(hostConfig), Binds: prepareBindMounts(binds), ...(init ? { Init: true } : {}) },
       ...(Array.isArray(command) && command.length ? { Cmd: command } : {}),
       ...(workingDir ? { WorkingDir: workingDir } : {}),
     },
@@ -141,7 +141,7 @@ async function createAttachStart(docker, createConfig, handleStreams, shouldAbor
 
 /**
  * Run one container to completion. `handleStreams(stdout, stderr)` must resolve
- * to `{ stdout, stderr }` once both streams end. Binds must be prepared already.
+ * to `{ stdout, stderr }` once both streams end.
  */
 async function launchContainer(docker, spec, { userMode, handleStreams = collectStreams, shouldAbort = null }) {
   const key = engineId(getCachedRuntime());

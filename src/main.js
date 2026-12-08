@@ -5,7 +5,6 @@ import store from "./store";
 import './assets/swal.scss';
 import vuetify from "./plugins/vuetify";
 import { sync } from "vuex-router-sync";
-import os from 'os'
 import '@mdi/font/css/materialdesignicons.css';
 // Fresh dockerode client each access so Docker↔Podman switches take effect.
 const { getDocker } = require("./utils/containerRuntime");
@@ -43,7 +42,6 @@ new Vue({
       .finally(() => {
         this.$store.dispatch('startDockerStatusMonitoring');
       });
-    this.$store.commit('setOsType', os.type());
     // Prevent blank screen in Electron builds
     if (this.$route.path != "/home") {
       this.$router.push("/home");

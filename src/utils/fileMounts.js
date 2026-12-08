@@ -100,7 +100,16 @@ function buildFileBinds(inputs, isHidden, scriptName) {
   return entries.map((entry) => bindFor(entry, modes[entry.input.name]));
 }
 
+/** "host:container[:ro]". `mustExist`: throw instead of letting the engine create an empty folder. */
+function bind(host, container, { ro = false, mustExist = false } = {}) {
+  if (mustExist && !fs.existsSync(host)) {
+    throw new Error(`Selected file not found. Select it again and restart.\n${host}`);
+  }
+  return `${host}:${container}${ro ? ":ro" : ""}`;
+}
+
 module.exports = {
+  bind,
   buildFileBinds,
   containerPathsByInput,
   isFileInputInUse,

@@ -1,11 +1,9 @@
 import Vue from "vue";
 import Vuex from "vuex";
 import yaml from 'js-yaml';
-import os from "os";
 import fs from "fs";
 import path from "path";
 import {
-  applyEngineHostConfig,
   detectEngine,
   detectionIsStale,
   detectRuntimes,
@@ -18,7 +16,6 @@ import {
   getDocker,
   pingRuntime,
   persistRuntimePreference,
-  prepareBindMounts,
   readRuntimePreference,
   setCachedRuntime,
 } from "../utils/containerRuntime";
@@ -26,6 +23,7 @@ import { getWorkflowConfigPath } from "../utils/scriptsPath";
 import { ensureContainerUser } from "../utils/containerUser";
 import { APP_LABEL, collectStreams, launchContainer, sweepByLabel } from "../utils/containerLaunch";
 import { AMD64, OPTIMOTU_IMAGE, ensureImage } from "../utils/images";
+import hostInfo from "../utils/hostInfo";
 var _ = require("lodash");
 const Swal = require("sweetalert2");
 const slash = require("slash");
@@ -74,12 +72,7 @@ export default new Vuex.Store({
     systemSpecs: {
       os: null,
       architecture: null,
-      userId: null,
-      groupId: null,
-      homeDir: null,
       dockerSettings: null,
-      CPU: null,
-      memory: null,
     },
     SUPPORTED_EXTENSIONS: [
       '.fastq', '.fasta', '.fq', '.fa', '.txt',
@@ -116,7 +109,6 @@ export default new Vuex.Store({
         podman: false,
       },
     },
-    OStype: "",
     Qcheck: {
       fileExtension: "",
       folderPath: "",
@@ -6602,9 +6594,6 @@ export default new Vuex.Store({
         ? mostCommonExtension 
         : null;
     },
-    setOsType(state, osType) {
-      state.OStype = osType;
-    },
     setNCPU(state, value) {
       state.dockerInfo.NCPU = value;
       state.resourcesChosen = true;
@@ -7022,40 +7011,14 @@ export default new Vuex.Store({
   actions: {
     async gatherSystemSpecs({ commit }) {
       try {
-
-        // Get OS type
-        const platform = os.platform();
-        const osType = platform === 'win32' ? 'windows' : 
-                       platform === 'darwin' ? 'mac' : 
-                       platform === 'linux' ? 'linux' : 'unknown';
-  
-        // Get architecture
-        const arch = os.arch();
-  
-        // Get user and group IDs (Unix-like systems)
-        let userId = null;
-        let groupId = null;
-        if (platform !== 'win32') {
-          userId = process.getuid();
-          groupId = process.getgid();
-        }
-  
-        // Get home directory
-        const homeDir = os.homedir();
-
-        // Get cores
-        const cpuCores = os.cpus().length;
-
-        // Get total memory
-        const totalMemory = os.totalmem();
-  
+        const platform = hostInfo.platform;
         // Docker Desktop JSON is used to apply CPU/RAM on macOS (and Linux
         // Desktop). Windows WSL2 does not read those keys — VM limits live in
         // %UserProfile%\.wslconfig.
         let dockerSettings = null;
 
         if (platform === 'darwin') {
-          const macDir = path.join(os.homedir(), 'Library', 'Group Containers', 'group.com.docker');
+          const macDir = path.join(hostInfo.home, 'Library', 'Group Containers', 'group.com.docker');
           const macSettingsPath = path.join(macDir, 'settings-store.json');
           const macLegacyPath = path.join(macDir, 'settings.json');
           if (fs.existsSync(macSettingsPath)) {
@@ -7065,8 +7028,8 @@ export default new Vuex.Store({
           }
         } else if (platform === 'linux') {
           // Check Docker Desktop first, then fallback to regular Docker
-          const desktopSettingsPath = path.join(os.homedir(), '.docker', 'desktop', 'settings-store.json');
-          const regularSettingsPath = path.join(os.homedir(), '.docker', 'settings-store.json');
+          const desktopSettingsPath = path.join(hostInfo.home, '.docker', 'desktop', 'settings-store.json');
+          const regularSettingsPath = path.join(hostInfo.home, '.docker', 'settings-store.json');
           if (fs.existsSync(desktopSettingsPath)) {
             dockerSettings = desktopSettingsPath;
           } else if (fs.existsSync(regularSettingsPath)) {
@@ -7074,17 +7037,7 @@ export default new Vuex.Store({
           }
         }
   
-        const specs = {
-          os: osType,
-          architecture: arch,
-          userId,
-          groupId,
-          homeDir,
-          dockerSettings,
-          CPU: cpuCores,
-          memory: totalMemory
-        };
-  
+        const specs = { os: hostInfo.os, architecture: hostInfo.arch, dockerSettings };
         commit('setSystemSpecs', specs);
         return specs;
       } catch (error) {
@@ -7116,7 +7069,7 @@ export default new Vuex.Store({
     },
     // One container of a run (Run.vue and the QC view): image, name conflicts,
     // the run's locked user, then the shared launch path. Removes it on exit.
-    async runContainer({ state, getters, dispatch }, { userLock, log, sanitizeChunk, env = [], binds = [], ...spec }) {
+    async runContainer({ state, getters, dispatch }, { userLock, log, sanitizeChunk, env = [], ...spec }) {
       await dispatch("imageCheck", spec.imageName);
       await dispatch("clearContainerConflicts", spec.containerName);
       const userMode = await userLock.get();
@@ -7125,16 +7078,22 @@ export default new Vuex.Store({
       if (state.stopRequested) {
         throw Object.assign(new Error("Workflow stopped"), { stopped: true });
       }
+      const { NCPU, MemTotal } = getters.containerResources;
       return launchContainer(
         getDocker(),
         {
           ...spec,
-          env: [`fileFormat=${state.data.fileFormat}`, `readType=${state.data.readType}`, ...env],
-          binds: prepareBindMounts(binds),
-          hostConfig: applyEngineHostConfig({
-            Memory: getters.containerResources.MemTotal,
-            NanoCpus: Math.round(Number(getters.containerResources.NCPU) * 1e9),
-          }),
+          // Base env every script gets; step env comes after and wins.
+          env: [
+            `fileFormat=${state.data.fileFormat}`,
+            `readType=${state.data.readType}`,
+            `cores=${NCPU}`,
+            `memoryBytes=${MemTotal}`,
+            `HOST_OS=${hostInfo.os}`,
+            `HOST_ARCH=${hostInfo.arch}`,
+            ...env,
+          ],
+          hostConfig: { Memory: MemTotal, NanoCpus: Math.round(Number(NCPU) * 1e9) },
         },
         {
           userMode,
