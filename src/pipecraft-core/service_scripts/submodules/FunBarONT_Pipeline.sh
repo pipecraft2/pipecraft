@@ -411,9 +411,6 @@ if [ -d "results" ]; then
     cp -r results/* "$RESULTS_DIR/" 2>/dev/null || echo "Note: Some result files may not exist yet"
 fi
 
-source /scripts/submodules/host_ownership.sh
-chown_bind_to_host /sequences
-
 echo ""
 echo "=========================================="
 echo "FunBarONT Pipeline Complete!"

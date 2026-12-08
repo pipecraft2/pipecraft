@@ -645,7 +645,10 @@ function remoteSocketFromInfo(info) {
 function resolvePodmanOptionsFromCli(podmanBin) {
   const info = readPodmanInfo(podmanBin);
   const remote = remoteSocketFromInfo(info);
-  const rootless = isRootlessFromPodmanInfo(info) || !isRootUser();
+  // `rootless` only picks the default socket path and the "(rootless)" label;
+  // the container user is measured separately (utils/containerUser.js).
+  // Trust `podman info` when we have it; guess from our own UID otherwise.
+  const rootless = info ? isRootlessFromPodmanInfo(info) : !isRootUser();
 
   if (remote.path && remote.exists) {
     return {
@@ -1056,7 +1059,7 @@ async function ensurePodmanRuntime(known = null) {
 
   const info = readPodmanInfo(podmanBin);
   const remote = remoteSocketFromInfo(info);
-  const rootless = isRootlessFromPodmanInfo(info) || !isRootUser();
+  const rootless = info ? isRootlessFromPodmanInfo(info) : !isRootUser();
   const rootfulSockets = new Set([defaultRootfulPodmanSocket(), "/var/run/podman/podman.sock"]);
   let socketPath = remote.path;
   if (rootless && rootfulSockets.has(socketPath)) {
@@ -1426,104 +1429,6 @@ function shouldDisableWindowsPodmanNetwork() {
   return false;
 }
 
-/**
- * Which user the container process should run as.
- *
- * Podman must run as 0:0:
- * - rootless: container UID 0 maps to the host user, so bind-mount writes are
- *   owned by you. Using hostUid:hostGid (e.g. 1000:1000) maps through the
- *   subordinate range and locks files as 100xxx on the host.
- * - rootful / Win / mac: 0:0 is writable; scripts chown via HOST_UID when needed.
- *
- * Docker normally runs as hostUid:hostGid so bind-mount outputs are already
- * owned by the user. Pass { asRoot: true } for images that must write into
- * root-owned paths inside the image (e.g. OptimOTU → /optimotu_targets). Those
- * scripts must chown bind mounts via HOST_UID afterward.
- *
- * Also honor the saved preference when cachedRuntime is briefly unset so we
- * never fall through to hostUid:hostGid under Podman by accident.
- */
-function getContainerUser(hostUid, hostGid, options = {}) {
-  const runtime = cachedRuntime || null;
-  const engine = runtime?.engine || readRuntimePreference();
-  if (engine === "podman" || options.asRoot) {
-    return "0:0";
-  }
-  if (hostUid == null || hostGid == null) {
-    return undefined;
-  }
-  return `${hostUid}:${hostGid}`;
-}
-
-/**
- * After a rootless Podman run, reclaim bind-mount files that were written as a
- * subordinate UID (lock icon in the file manager). Inside `podman unshare`,
- * UID 0 is the host user — chown to 0:0 remaps ownership back to you.
- * No-op for Docker / rootful / non-Linux / missing paths.
- */
-async function reclaimBindMountOwnership(hostPaths) {
-  if (process.platform === "win32") {
-    return;
-  }
-
-  let runtime = cachedRuntime;
-  let engine = runtime?.engine || readRuntimePreference();
-  if (!runtime && engine !== "docker") {
-    runtime = tryResolvePodman();
-    if (runtime) {
-      engine = "podman";
-    }
-  }
-  if (engine !== "podman") {
-    return;
-  }
-  if (runtime && runtime.rootless === false) {
-    return;
-  }
-
-  const paths = [...new Set((hostPaths || []).filter(Boolean))].filter((p) => {
-    try {
-      return fs.existsSync(p);
-    } catch {
-      return false;
-    }
-  });
-  if (!paths.length) {
-    return;
-  }
-
-  const podmanBin = runtime?.binaryPath || findExecutable("podman");
-  if (!podmanBin) {
-    return;
-  }
-
-  try {
-    await runCli(podmanBin, ["unshare", "chown", "-R", "0:0", ...paths], CLI_TIMEOUT_MS * 4);
-  } catch (error) {
-    console.warn(
-      "Could not reclaim bind-mount ownership via podman unshare:",
-      error?.message || error
-    );
-  }
-}
-
-/** Host paths from dockerode-style "host:container[:opts]" bind specs. */
-// Host paths of writable binds; read-only mounts cannot gain foreign-owned files.
-function hostPathsFromBinds(binds) {
-  if (!Array.isArray(binds)) {
-    return [];
-  }
-  return binds
-    .map((bind) => {
-      const parsed = parseBindSpec(bind);
-      if (!parsed || parsed.options.split(",").includes("ro")) {
-        return null;
-      }
-      return parsed.host;
-    })
-    .filter(Boolean);
-}
-
 function engineDisplayName(engine) {
   if (engine === "podman") {
     return "Podman";
@@ -1652,11 +1557,9 @@ module.exports = {
   dockerDesktopWindowsExe,
   findExecutable,
   getCachedRuntime,
-  getContainerUser,
   getDockerodeOptionsFromContextSync,
   getKnownRuntime,
   getResolvedDockerodeOptions,
-  hostPathsFromBinds,
   identifyEngineFromVersion,
   listRuntimeCandidates,
   parseHostToOptions,
@@ -1664,7 +1567,6 @@ module.exports = {
   persistRuntimePreference,
   prepareBindMounts,
   readRuntimePreference,
-  reclaimBindMountOwnership,
   resolveContainerRuntimeSync,
   setCachedRuntime,
   setRuntimePreference,

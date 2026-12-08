@@ -127,6 +127,7 @@ const { dialog } = require("@electron/remote");
 
 import Run from "./Run";
 import SelectedRoutes from "./SelectedRoutes";
+import { stopAndRemoveContainer } from "../utils/containerLaunch";
 
 
 export default {
@@ -158,11 +159,16 @@ export default {
       this.$store.state.selectedSteps = [];
     },
     async stopWorkflow() {
-      var container = this.$docker.getContainer(
+      const container = this.$docker.getContainer(
         this.$store.state.runInfo.containerID
       );
-      container.remove({ v: true, force: true });
-      this.$store.commit("resetRunInfo");
+      // Graceful: SIGTERM, SIGKILL after the timeout, then remove. The run's
+      // own wait() returns and its cleanup handles an already-removed container.
+      try {
+        await stopAndRemoveContainer(container);
+      } finally {
+        this.$store.commit("resetRunInfo");
+      }
     },
     folderSelect() {
       Swal.mixin({

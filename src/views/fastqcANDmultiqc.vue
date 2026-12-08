@@ -93,15 +93,13 @@
 
 <script>
 import { mapGetters } from "vuex";
-import { PassThrough } from "stream";
 import Swal from "sweetalert2";
 import {
   prepareBindMounts,
   applyEngineHostConfig,
-  getContainerUser,
-  hostPathsFromBinds,
-  reclaimBindMountOwnership,
 } from "../utils/containerRuntime";
+import { createUserLock } from "../utils/containerUser";
+import { launchContainer } from "../utils/containerLaunch";
 
 const { shell } = require("electron");
 
@@ -124,8 +122,10 @@ export default {
 
       const folder = this.$store.state.Qcheck.folderPath;
       const format = this.$store.state.Qcheck.fileExtension;
-      const userId = this.$store.state.systemSpecs.userId;
-      const groupId = this.$store.state.systemSpecs.groupId;
+      // FastQC and MultiQC run as the same, probed container user.
+      const userLock = createUserLock((image) =>
+        this.$store.dispatch("resolveContainerUser", { fallbackImage: image })
+      );
 
       try {
         const fastqcResult = await this.runContainer({
@@ -138,13 +138,8 @@ export default {
             "mkdir -p quality_check && fastqc --outdir quality_check *$format",
           ],
           binds: [`${folder}:/input`],
-          env: [
-            `format=${format}`,
-            `HOST_UID=${userId}`,
-            `HOST_GID=${groupId}`,
-          ],
-          userId,
-          groupId,
+          env: [`format=${format}`],
+          userLock,
         });
 
         if (fastqcResult.StatusCode !== 0) {
@@ -158,13 +153,8 @@ export default {
           workingDir: "/input",
           // Omit command so the image ENTRYPOINT/CMD run as usual.
           binds: [`${folder}/quality_check:/input`],
-          env: [
-            `format=${format}`,
-            `HOST_UID=${userId}`,
-            `HOST_GID=${groupId}`,
-          ],
-          userId,
-          groupId,
+          env: [`format=${format}`],
+          userLock,
         });
 
         if (multiqcResult.StatusCode !== 0) {
@@ -187,7 +177,7 @@ export default {
     },
 
     /**
-     * Same create → attach → demux → wait → remove path as Run.vue.
+     * Same launch path as Run.vue (utils/containerLaunch.js).
      */
     async runContainer(spec) {
       const {
@@ -197,110 +187,37 @@ export default {
         env = [],
         binds,
         workingDir,
-        userId,
-        groupId,
+        userLock,
       } = spec;
 
       await this.$store.dispatch("imageCheck", imageName);
       await this.$store.dispatch("clearContainerConflicts", containerName);
+      const userMode = await userLock.get(imageName);
 
       const memory = this.$store.state.dockerInfo.MemTotal;
       const nanoCpus = Math.round(
         Number(this.$store.state.dockerInfo.NCPU) * 1e9
       );
-      const createConfig = {
-        Image: imageName,
-        name: containerName,
-        Tty: false,
-        AttachStdout: true,
-        AttachStderr: true,
-        Platform: "linux/amd64",
-        Env: env,
-        HostConfig: applyEngineHostConfig({
-          Binds: prepareBindMounts(binds),
-          Memory: memory,
-          NanoCpus: nanoCpus,
-        }),
-      };
-      const containerUser = getContainerUser(userId, groupId);
-      if (containerUser) {
-        createConfig.User = containerUser;
-      }
-      if (workingDir) {
-        createConfig.WorkingDir = workingDir;
-      }
-      if (Array.isArray(command) && command.length > 0) {
-        createConfig.Cmd = command;
-      }
-
-      let container = null;
-      try {
-        container = await this.$docker.createContainer(createConfig);
-
-        const attachStream = await container.attach({
-          stream: true,
-          stdout: true,
-          stderr: true,
-        });
-        const stdoutStream = new PassThrough();
-        const stderrStream = new PassThrough();
-        container.modem.demuxStream(attachStream, stdoutStream, stderrStream);
-
-        const endStreams = () => {
-          try {
-            stdoutStream.end();
-          } catch (err) {
-            console.debug("stdoutStream.end failed:", err && err.message);
-          }
-          try {
-            stderrStream.end();
-          } catch (err) {
-            console.debug("stderrStream.end failed:", err && err.message);
-          }
-        };
-        attachStream.on("end", endStreams);
-        attachStream.on("close", endStreams);
-
-        const logPromise = this.handleDemuxedStreams(stdoutStream, stderrStream);
-
-        await container.start();
-        const data = await container.wait();
-        endStreams();
-
-        let stdout = "";
-        let stderr = "";
-        try {
-          const res = await this.waitWithTimeout(logPromise, 2000);
-          stdout = res.stdout || "";
-          stderr = res.stderr || "";
-        } catch (err) {
-          console.debug("log drain timeout or error:", err && err.message);
+      return launchContainer(
+        this.$docker,
+        {
+          imageName,
+          containerName,
+          command,
+          env,
+          workingDir,
+          binds: prepareBindMounts(binds),
+          hostConfig: applyEngineHostConfig({
+            Memory: memory,
+            NanoCpus: nanoCpus,
+          }),
+        },
+        {
+          userMode,
+          handleStreams: (stdoutStream, stderrStream) =>
+            this.handleDemuxedStreams(stdoutStream, stderrStream),
         }
-
-        return {
-          StatusCode: data.StatusCode,
-          stdout,
-          stderr,
-        };
-      } finally {
-        if (container) {
-          try {
-            await container.remove({ v: true, force: true });
-          } catch (err) {
-            const msg = err && err.message ? err.message : "";
-            if (
-              !(msg.includes("HTTP code 404") || msg.includes("HTTP code 409"))
-            ) {
-              console.warn("Non-fatal remove error:", err);
-            }
-          }
-        }
-        try {
-          await reclaimBindMountOwnership(hostPathsFromBinds(binds));
-        } catch (err) {
-          console.warn("Ownership reclaim failed:", err && err.message);
-        }
-      }
+      );
     },
 
     handleDemuxedStreams(stdoutStream, stderrStream) {
@@ -335,21 +252,6 @@ export default {
           endedStderr = true;
           tryResolve();
         });
-      });
-    },
-
-    waitWithTimeout(promise, ms) {
-      return new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error("timeout")), ms);
-        promise
-          .then((v) => {
-            clearTimeout(t);
-            resolve(v);
-          })
-          .catch((e) => {
-            clearTimeout(t);
-            reject(e);
-          });
       });
     },
 

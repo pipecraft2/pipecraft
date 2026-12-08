@@ -1,6 +1,6 @@
 # OptimOTU v6.0.1 (https://github.com/brendanf/optimotu_targets/releases/tag/v6.0.1)
 #
-# Not used by the app yet. The running image is still pipecraft/optimotu:5.1
+# Not used by the app yet. The running image is still pipecraft/optimotu:5.1.1
 # from Dockerfile_optimOTU. Switch the image name only after a real run succeeds.
 #
 # What comes from the v6.0.1 git archive:
@@ -100,3 +100,8 @@ RUN wget --quiet https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86
     rm -rf /var/lib/apt/lists/* && \
     gzip /optimotu_targets/protaxAnimal/refs.aln && \
     mv /optimotu_targets/protaxAnimal/refs.aln.gz /optimotu_targets/protaxAnimal/refs.aln
+
+# Containers run as the user PipeCraft measured for the engine (often the
+# host UID, not root), so everything the pipeline writes here must be writable
+# by any UID.
+RUN chmod -R a+rwX /optimotu_targets

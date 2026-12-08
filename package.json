@@ -22,6 +22,7 @@
     "serve": "vue-cli-service serve",
     "build": "vue-cli-service build",
     "lint": "vue-cli-service lint",
+    "test:unit": "node --test \"tests/unit/**/*.test.js\"",
     "electron:publish": "vue-cli-service electron:build --publish always",
     "electron:build": "vue-cli-service electron:build",
     "electron:serve": "node scripts/electron-serve.js",

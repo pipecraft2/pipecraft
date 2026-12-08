@@ -68,3 +68,8 @@ RUN sed -i 's|BASEDIR=$(pwd)|BASEDIR="/optimotu_targets"|g' /optimotu_targets/sc
     rm -rf /var/lib/apt/lists/* && \
     gzip protaxAnimal/refs.aln && \
     mv protaxAnimal/refs.aln.gz protaxAnimal/refs.aln
+
+# Containers run as the user PipeCraft measured for the engine (often the
+# host UID, not root), so everything the pipeline writes here must be writable
+# by any UID.
+RUN chmod -R a+rwX /optimotu_targets

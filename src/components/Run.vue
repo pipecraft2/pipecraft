@@ -34,11 +34,9 @@
 
 <script>
 import path from 'path';
-import os from 'os';
 import fs from 'fs';
 import slash from 'slash';
 import Swal from 'sweetalert2';
-import { PassThrough } from 'stream';
 import JSONfn from 'json-fn';
 import { mapState, mapGetters } from "vuex";
 import { stringify } from "envfile";
@@ -46,13 +44,12 @@ import cloneDeep from 'lodash/cloneDeep';
 import { getServiceScriptsPath, getWorkflowConfigPath, applyNextItsChimeraParams } from "../utils/scriptsPath";
 import { buildFileBinds, containerPathsByInput } from "../utils/fileMounts";
 import { prepareDbCacheBind } from "../utils/dbCache";
-import {
-  getContainerUser,
-  prepareBindMounts,
-  applyEngineHostConfig,
-  hostPathsFromBinds,
-  reclaimBindMountOwnership,
-} from "../utils/containerRuntime";
+import { prepareBindMounts, applyEngineHostConfig } from "../utils/containerRuntime";
+import { createUserLock } from "../utils/containerUser";
+import { launchContainer } from "../utils/containerLaunch";
+
+// Published with this release; bump together with image_mapping.json.
+const OPTIMOTU_IMAGE = "pipecraft/optimotu:5.1.1";
 
 export default {
   name: "Run",
@@ -117,34 +114,7 @@ export default {
       };
     }
   },
-  data() {
-    return {
-      userId: null,
-      groupId: null
-    };
-  },
-  created() {
-    this.initUserAndGroupId();
-  },
   methods: {
-    initUserAndGroupId() {
-      if (os.platform() === 'win32') {
-        console.log('Windows system detected, using default user/group IDs');
-        this.userId = 1000;
-        this.groupId = 1000;
-        return;
-      }
-      try {
-        const { execSync } = require('child_process');
-        this.userId = parseInt(execSync('id -u').toString().trim());
-        this.groupId = parseInt(execSync('id -g').toString().trim());
-        console.log(`User ID: ${this.userId}, Group ID: ${this.groupId}`);
-      } catch (error) {
-        console.warn('Could not get user/group ID, using default');
-        this.userId = 1000;
-        this.groupId = 1000;
-      }
-    },
     async confirmRun(name) {
       return Swal.fire({
         title: `Run ${name.replace(/_/g, " ")}?`,
@@ -199,8 +169,11 @@ export default {
     },
 
     /**
-     * One dockerode path for every workflow and every step.
-     * Removes the container when it exits. Does not reset workingDir.
+     * One dockerode path for every workflow and every step (shared with
+     * fastqcANDmultiqc.vue through utils/containerLaunch.js).
+     * The container user comes from the per-engine probe, locked for the
+     * whole run by `userLock`. Removes the container when it exits.
+     * Does not reset workingDir.
      */
     async runContainer(spec) {
       const {
@@ -212,106 +185,39 @@ export default {
         workingDir,
         log,
         sanitizeChunk,
-        runAsRoot = false,
+        userLock,
       } = spec;
 
       await this.$store.dispatch("imageCheck", imageName);
       await this.$store.dispatch("clearContainerConflicts", containerName);
+      const lock = userLock || createUserLock((image) =>
+        this.$store.dispatch("resolveContainerUser", { fallbackImage: image })
+      );
+      const userMode = await lock.get(imageName);
 
       const memory = this.$store.state.dockerInfo.MemTotal;
       const nanoCpus = Math.round(Number(this.$store.state.dockerInfo.NCPU) * 1e9);
-      const createConfig = {
-        Image: imageName,
-        name: containerName,
-        Cmd: command,
-        Tty: false,
-        AttachStdout: true,
-        AttachStderr: true,
-        Platform: "linux/amd64",
-        Env: [
-          `HOST_UID=${this.userId}`,
-          `HOST_GID=${this.groupId}`,
-          `fileFormat=${this.$store.state.data.fileFormat}`,
-          `readType=${this.$store.state.data.readType}`,
-          ...env,
-        ],
-        HostConfig: applyEngineHostConfig({
-          Binds: prepareBindMounts(binds),
-          Memory: memory,
-          NanoCpus: nanoCpus,
-        }),
-        // OptimOTU (and similar) need root inside the image FS; scripts chown
-        // bind mounts back to HOST_UID. Podman is always 0:0 via getContainerUser.
-        User: getContainerUser(this.userId, this.groupId, { asRoot: runAsRoot }),
-      };
-      if (workingDir) {
-        createConfig.WorkingDir = workingDir;
-      }
-
-      let container = null;
-      try {
-        container = await this.$docker.createContainer(createConfig);
-
-        const attachStream = await container.attach({
-          stream: true,
-          stdout: true,
-          stderr: true,
-        });
-        const stdoutStream = new PassThrough();
-        const stderrStream = new PassThrough();
-        container.modem.demuxStream(attachStream, stdoutStream, stderrStream);
-        const endStreams = () => {
-          try { stdoutStream.end(); } catch (err) { console.debug("stdoutStream.end failed:", err && err.message); }
-          try { stderrStream.end(); } catch (err) { console.debug("stderrStream.end failed:", err && err.message); }
-        };
-        attachStream.on("end", endStreams);
-        attachStream.on("close", endStreams);
-
-        const logPromise = this.handleDemuxedStreams(
-          stdoutStream,
-          stderrStream,
-          log,
-          sanitizeChunk
-        );
-
-        await container.start();
-        const data = await container.wait();
-        endStreams();
-
-        let stdout = "";
-        let stderr = "";
-        try {
-          const res = await this.waitWithTimeout(logPromise, 2000);
-          stdout = res.stdout || "";
-          stderr = res.stderr || "";
-        } catch (err) {
-          console.debug("log drain timeout or error:", err && err.message);
+      return launchContainer(
+        this.$docker,
+        {
+          imageName,
+          containerName,
+          command,
+          workingDir,
+          env: [
+            `fileFormat=${this.$store.state.data.fileFormat}`,
+            `readType=${this.$store.state.data.readType}`,
+            ...env,
+          ],
+          binds: prepareBindMounts(binds),
+          hostConfig: applyEngineHostConfig({ Memory: memory, NanoCpus: nanoCpus }),
+        },
+        {
+          userMode,
+          handleStreams: (stdoutStream, stderrStream) =>
+            this.handleDemuxedStreams(stdoutStream, stderrStream, log, sanitizeChunk),
         }
-
-        return {
-          StatusCode: data.StatusCode,
-          stdout,
-          stderr,
-        };
-      } finally {
-        if (container) {
-          try {
-            await container.remove({ v: true, force: true });
-          } catch (err) {
-            const msg = err && err.message ? err.message : "";
-            if (!(msg.includes("HTTP code 404") || msg.includes("HTTP code 409"))) {
-              console.warn("Non-fatal remove error:", err);
-            }
-          }
-        }
-        // Rootless Podman: if the process ran as a non-0 UID, bind mounts land
-        // in the subordinate range (lock icon). Reclaim as the host user.
-        try {
-          await reclaimBindMountOwnership(hostPathsFromBinds(binds));
-        } catch (err) {
-          console.warn("Ownership reclaim failed:", err && err.message);
-        }
-      }
+      );
     },
 
     /**
@@ -329,6 +235,12 @@ export default {
           return;
         }
         started = true;
+
+        // Every container of this run uses the same user. The first container
+        // resolves it (probing with its own image if busybox is unavailable).
+        const userLock = createUserLock((image) =>
+          this.$store.dispatch("resolveContainerUser", { fallbackImage: image })
+        );
 
         this.$store.commit("addWorkingDir", "/input");
         this.autoSaveConfig();
@@ -379,6 +291,7 @@ export default {
 
           const runResult = await this.runContainer({
             ...spec,
+            userLock,
             log,
             sanitizeChunk: spec.sanitizeChunk || step.sanitizeChunk,
           });
@@ -480,11 +393,9 @@ export default {
             await this.$store.dispatch("generateOptimOTUYamlConfig");
           },
           buildSpec: () => ({
-            imageName: "pipecraft/optimotu:5.1",
+            imageName: OPTIMOTU_IMAGE,
             containerName: "optimotu",
             command: ["bash", "/scripts/run_optimotu_dev.sh"],
-            // Docker: write into root-owned /optimotu_targets; script chowns sequences.
-            runAsRoot: true,
             env: [
               "R_ENABLE_JIT=0",
               "R_COMPILE_PKGS=0",
@@ -570,7 +481,6 @@ export default {
       return {
         Tty: false,
         WorkingDir: WorkingDir,
-        User: getContainerUser(this.userId, this.groupId),
         name: Hostname,
         platform: "linux/amd64",
         Volumes: {},
@@ -579,11 +489,7 @@ export default {
           Memory: this.$store.state.dockerInfo.MemTotal,
           NanoCpus: Math.round(Number(this.$store.state.dockerInfo.NCPU) * 1e9)
         }),
-        Env: [
-          `HOST_UID=${this.userId}`,
-          `HOST_GID=${this.groupId}`,
-          ...envVariables
-        ],
+        Env: [...envVariables],
       };
     },
 
@@ -851,18 +757,13 @@ export default {
         WorkingDir: WorkingDir,
         name: Hostname,
         platform: "linux/amd64",
-        User: getContainerUser(this.userId, this.groupId),
         Volumes: {},
         HostConfig: applyEngineHostConfig({
           Binds: Binds,
           Memory: this.$store.state.dockerInfo.MemTotal,
           NanoCpus: Math.round(Number(this.$store.state.dockerInfo.NCPU) * 1e9)
         }),
-        Env: [
-          `HOST_UID=${this.userId}`,
-          `HOST_GID=${this.groupId}`,
-          ...envVariables
-        ],
+        Env: [...envVariables],
       };
     },
     sanitizeNextITSLog(chunk) {
@@ -937,20 +838,14 @@ export default {
       return focused || 'Unknown error';
     },
 
-    waitWithTimeout(promise, ms) {
-      return new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error('timeout')), ms);
-        promise.then((v) => { clearTimeout(t); resolve(v); })
-               .catch((e) => { clearTimeout(t); reject(e); });
-      });
-    },
-
     async handleDockerError(error, log) {
       const statusCode = error?.StatusCode ?? null;
       const message = error?.message || '';
 
+      // 143 = SIGTERM from a graceful Stop, 137 = killed after the timeout.
       const isGracefulStop =
         statusCode === 137 ||
+        statusCode === 143 ||
         message.includes('HTTP code 404') ||
         message.includes('HTTP code 409');
 
