@@ -203,7 +203,7 @@ export default {
 
       await this.$store.dispatch("imageCheck", imageName);
       await this.$store.dispatch("clearContainerConflicts", containerName);
-      const userMode = await userLock.get(imageName);
+      const userMode = await userLock.get();
       // Stop pressed while the image was pulling or the probe ran: there is
       // no container yet, so do not create one.
       if (this.$store.state.stopRequested) {
@@ -266,11 +266,8 @@ export default {
         started = true;
         this.$store.commit("setStopRequested", false);
 
-        // Every container of this run uses the same user. The first container
-        // resolves it (probing with its own image if busybox is unavailable).
-        const userLock = createUserLock((image) =>
-          this.$store.dispatch("resolveContainerUser", { fallbackImage: image })
-        );
+        // Every container of this run uses the same user, resolved once.
+        const userLock = createUserLock(() => this.$store.dispatch("resolveContainerUser"));
 
         this.$store.commit("addWorkingDir", "/input");
         this.autoSaveConfig();

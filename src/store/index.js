@@ -6752,7 +6752,7 @@ export default new Vuex.Store({
       };
     },
     setContainerUser(state, mode) {
-      state.containerRuntime.containerUser = mode && !mode.blocked && !mode.deferred ? mode.user : "";
+      state.containerRuntime.containerUser = mode && !mode.blocked ? mode.user : "";
     },
     setRuntimeRunning(state, running) {
       state.containerRuntime.running = {
@@ -7330,24 +7330,19 @@ export default new Vuex.Store({
         }
       }
     },
-    // Which user containers run as on the active engine. Probes once per
-    // engine/socket/version with busybox; if busybox cannot be pulled and a
-    // fallbackImage is given (the workflow's first image, already pulled),
-    // probes with that image instead. `background` (engine activation) only
-    // probes when busybox is already present; otherwise the first run does it.
-    async resolveContainerUser({ commit }, { fallbackImage = null, background = false } = {}) {
+    // Which user containers run as on the active engine (measured once per
+    // engine, see utils/containerUser.js). `quiet` skips the offline warning.
+    async resolveContainerUser({ commit }, { quiet = false } = {}) {
       const runtime = getCachedRuntime();
       if (!runtime?.options) {
         throw new Error("No container engine is connected. Choose Docker or Podman in Resource Manager.");
       }
-      const mode = await ensureContainerUser({
-        docker: getDockerInstance(runtime),
-        runtime,
-        fallbackImage,
-        allowPull: !background,
-      });
+      const mode = await ensureContainerUser({ docker: getDockerInstance(runtime), runtime });
       if (getCachedRuntime() === runtime) {
         commit("setContainerUser", mode);
+      }
+      if (mode.warning && !quiet) {
+        Swal.fire({ toast: true, position: "top-end", icon: "warning", title: mode.warning, showConfirmButton: false, timer: 8000, theme: "dark" });
       }
       return mode;
     },
@@ -7402,7 +7397,7 @@ export default new Vuex.Store({
         await dispatch("fetchDockerInfo");
         // Measure the container user for this engine in the background (cached
         // per engine, so switching back does not re-probe). Runs await it.
-        dispatch("resolveContainerUser", { background: true }).catch((err) =>
+        dispatch("resolveContainerUser", { quiet: true }).catch((err) =>
           console.warn("Container user probe failed:", err?.message || err)
         );
         return "running";

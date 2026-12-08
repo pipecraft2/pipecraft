@@ -1,191 +1,100 @@
 /**
  * The one dockerode path for starting workflow containers:
- * create -> attach -> start -> wait -> stop/remove.
+ * create -> attach -> start -> wait -> stop/remove. `User` always comes from the
+ * locked container-user mode (containerUser.js), so nothing skips the probe.
  *
- * Every container PipeCraft runs goes through `launchContainer`, which always
- * sets `User` from the locked container-user mode (see containerUser.js), so
- * nothing can skip the per-engine probe.
- *
- * Containers get `HostConfig.Init: true` (docker-init / Podman's catatonit as
- * PID 1). Without it the workflow shell is PID 1, the kernel drops SIGTERM, and
- * Stop always waits the full timeout before SIGKILL. If the engine has no init
- * binary, the container is recreated without it (and Init is skipped for the
- * rest of the session).
+ * Containers get `HostConfig.Init: true`: otherwise the workflow shell is PID 1,
+ * the kernel drops SIGTERM, and Stop always waits the full timeout before
+ * SIGKILL. If the engine has no init binary the container is recreated without
+ * it (remembered per engine connection).
  */
-
 const { PassThrough } = require("stream");
 const { applyUserMode } = require("./containerUser");
 
 const STOP_TIMEOUT_SECONDS = 10;
-
-// Engines (by dockerode connection) that have no init binary.
 const initUnsupportedEngines = new Set();
 
-function engineKeyOf(docker) {
-  const o = (docker && docker.modem) || {};
-  return [o.socketPath || "", o.host || "", o.port || "", o.protocol || ""].join("|");
-}
+const errorText = (err) => String(err?.json?.message || err?.message || err || "");
+const statusOf = (err) => err?.statusCode || Number(/HTTP code (\d{3})/.exec(errorText(err))?.[1]) || null;
+// remove(): 404 = gone; a 409 "is running" is not benign (needs force), only "already in progress" is.
+const benignRemove = (err) => statusOf(err) === 404 || (statusOf(err) === 409 && /already in progress/i.test(errorText(err)));
 
-function errorText(err) {
-  return String((err && (err.json?.message || err.message)) || err || "");
-}
-
-function statusOf(err) {
-  if (err && err.statusCode) {
-    return err.statusCode;
-  }
-  const match = /HTTP code (\d{3})/.exec(errorText(err));
-  return match ? Number(match[1]) : null;
-}
-
-/** stop(): 304 = already stopped, 404 = gone. */
-function ignorableStopError(err) {
-  const status = statusOf(err);
-  return status === 304 || status === 404;
-}
-
-/**
- * remove(): 404 = gone; 409 only when a removal is already in progress.
- * A 409 "container is running" is NOT ignorable: it needs the force fallback.
- */
-function ignorableRemoveError(err) {
-  const status = statusOf(err);
-  if (status === 404) {
-    return true;
-  }
-  return status === 409 && /already in progress/i.test(errorText(err));
-}
-
-/**
- * Stop with a grace period (SIGTERM, then SIGKILL after `timeout` seconds),
- * then remove. Safe on containers that already exited or are gone.
- */
+/** Stop (SIGTERM, SIGKILL after `timeout` s), then remove. Safe if already stopped or gone. */
 async function stopAndRemoveContainer(container, timeout = STOP_TIMEOUT_SECONDS) {
-  if (!container) {
-    return;
-  }
+  if (!container) return;
   try {
     await container.stop({ t: timeout });
   } catch (err) {
-    if (!ignorableStopError(err)) {
-      console.warn("Non-fatal stop error:", err);
-    }
+    if (![304, 404].includes(statusOf(err))) console.warn("Non-fatal stop error:", err);
   }
   try {
     await container.remove({ v: true });
   } catch (err) {
-    if (!ignorableRemoveError(err)) {
-      // Still running (stop failed) or stuck: force so the next run's name is free.
-      try {
-        await container.remove({ v: true, force: true });
-      } catch (forceErr) {
-        if (!ignorableRemoveError(forceErr)) {
-          console.warn("Non-fatal remove error:", forceErr);
-        }
-      }
-    }
+    if (benignRemove(err)) return;
+    // Still running (stop failed) or stuck: force, so the next run's name is free.
+    await container.remove({ v: true, force: true }).catch((e) => benignRemove(e) || console.warn("Non-fatal remove error:", e));
   }
-}
-
-function waitWithTimeout(promise, ms) {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("timeout")), ms);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      }
-    );
-  });
 }
 
 /** Build the dockerode create config. Pure; exported for tests. */
 function buildCreateConfig(spec, userMode, { init = true } = {}) {
   const { imageName, containerName, command, env = [], binds = [], workingDir, hostConfig = {} } = spec;
-  const createConfig = {
-    Image: imageName,
-    name: containerName,
-    Tty: false,
-    AttachStdout: true,
-    AttachStderr: true,
-    Platform: "linux/amd64",
-    Env: [...env],
-    HostConfig: { ...hostConfig, Binds: binds },
-  };
-  if (init) {
-    createConfig.HostConfig.Init = true;
-  }
-  if (Array.isArray(command) && command.length > 0) {
-    createConfig.Cmd = command;
-  }
-  if (workingDir) {
-    createConfig.WorkingDir = workingDir;
-  }
-  return applyUserMode(createConfig, userMode);
+  return applyUserMode(
+    {
+      Image: imageName,
+      name: containerName,
+      Tty: false,
+      AttachStdout: true,
+      AttachStderr: true,
+      Platform: "linux/amd64",
+      Env: env,
+      HostConfig: { ...hostConfig, Binds: binds, ...(init ? { Init: true } : {}) },
+      ...(Array.isArray(command) && command.length ? { Cmd: command } : {}),
+      ...(workingDir ? { WorkingDir: workingDir } : {}),
+    },
+    userMode
+  );
 }
 
 /** The engine could not find/run its init binary (docker-init, catatonit). */
-function isInitError(err) {
-  return /docker-init|catatonit|\btini\b|container-init binary/i.test(errorText(err));
-}
+const isInitError = (err) => /docker-init|catatonit|\btini\b|container-init binary/i.test(errorText(err));
 
 /**
- * How a finished or failed run should be reported. A user-requested stop is
- * "stopped" whatever the exit code (143 SIGTERM, 137 SIGKILL, 130, 1, or 0 from
- * a script that traps SIGTERM). Without a stop request, 137 is a kill (often
- * out of memory) and is reported as an error.
+ * How a run ended. A user-requested stop is "stopped" whatever the exit code
+ * (143, 137, 130, 1, or 0 from a script that traps SIGTERM); without one, 137
+ * (often out of memory) is an error.
  */
 function classifyRunEnd({ stopRequested = false, statusCode = null, error = null } = {}) {
-  if (stopRequested) {
-    return "stopped";
-  }
-  if (!error && statusCode === 0) {
-    return "success";
-  }
-  return "error";
+  if (stopRequested) return "stopped";
+  return !error && statusCode === 0 ? "success" : "error";
 }
 
 async function createAttachStart(docker, createConfig, handleStreams, shouldAbort) {
   const container = await docker.createContainer(createConfig);
   try {
-    const abortError = () => {
-      const error = new Error("Workflow stopped");
-      error.stopped = true;
-      return error;
+    // Stop pressed during create/attach/start: the Stop button's own stop call
+    // may have missed this container, so remove it here instead of running it.
+    const abortIfRequested = async (stopFirst) => {
+      if (!shouldAbort?.()) return;
+      if (stopFirst) await stopAndRemoveContainer(container, 0);
+      throw Object.assign(new Error("Workflow stopped"), { stopped: true });
     };
-    // Stop pressed while this container was being created: the Stop button's
-    // own stop call got "no such container". Remove it without starting it.
-    if (shouldAbort && shouldAbort()) {
-      throw abortError();
-    }
-    const abortIfRequested = async () => {
-      if (shouldAbort && shouldAbort()) {
-        // Also stops a start that raced with the Stop button's own stop call.
-        await stopAndRemoveContainer(container, 0);
-        throw abortError();
-      }
-    };
+    await abortIfRequested(false);
     const attachStream = await container.attach({ stream: true, stdout: true, stderr: true });
     const stdoutStream = new PassThrough();
     const stderrStream = new PassThrough();
     container.modem.demuxStream(attachStream, stdoutStream, stderrStream);
     const endStreams = () => {
-      try { stdoutStream.end(); } catch (err) { console.debug("stdoutStream.end failed:", err && err.message); }
-      try { stderrStream.end(); } catch (err) { console.debug("stderrStream.end failed:", err && err.message); }
+      for (const stream of [stdoutStream, stderrStream]) {
+        try { stream.end(); } catch (err) { console.debug("stream.end failed:", err && err.message); }
+      }
     };
     attachStream.on("end", endStreams);
     attachStream.on("close", endStreams);
     const logPromise = handleStreams(stdoutStream, stderrStream);
-    // Stop pressed during attach: do not start it.
-    if (shouldAbort && shouldAbort()) {
-      throw abortError();
-    }
+    await abortIfRequested(false);
     await container.start();
-    await abortIfRequested();
+    await abortIfRequested(true);
     return { container, logPromise, endStreams };
   } catch (err) {
     err.container = container;
@@ -194,47 +103,43 @@ async function createAttachStart(docker, createConfig, handleStreams, shouldAbor
 }
 
 /**
- * Run one container to completion.
- * `handleStreams(stdout, stderr)` must resolve to `{ stdout, stderr }` once
- * both streams end. Binds must already be prepared for the engine.
+ * Run one container to completion. `handleStreams(stdout, stderr)` must resolve
+ * to `{ stdout, stderr }` once both streams end. Binds must be prepared already.
  */
 async function launchContainer(docker, spec, { userMode, handleStreams, shouldAbort = null }) {
+  const key = [docker?.modem?.socketPath, docker?.modem?.host, docker?.modem?.port].join("|");
   let container = null;
-  const engineKey = engineKeyOf(docker);
   try {
     let started;
-    const useInit = !initUnsupportedEngines.has(engineKey);
-    try {
-      started = await createAttachStart(docker, buildCreateConfig(spec, userMode, { init: useInit }), handleStreams, shouldAbort);
-    } catch (err) {
-      if (!useInit || err.stopped || !isInitError(err)) {
-        container = err.container || null;
-        throw err;
-      }
-      console.warn("Container engine has no init binary; running without Init:", errorText(err));
-      initUnsupportedEngines.add(engineKey);
-      await stopAndRemoveContainer(err.container, 0);
+    for (const init of initUnsupportedEngines.has(key) ? [false] : [true, false]) {
       try {
-        started = await createAttachStart(docker, buildCreateConfig(spec, userMode, { init: false }), handleStreams, shouldAbort);
-      } catch (retryErr) {
-        container = retryErr.container || null;
-        throw retryErr;
+        started = await createAttachStart(docker, buildCreateConfig(spec, userMode, { init }), handleStreams, shouldAbort);
+        break;
+      } catch (err) {
+        container = err.container || null;
+        if (!init || err.stopped || !isInitError(err)) throw err;
+        console.warn("Container engine has no init binary; running without Init:", errorText(err));
+        initUnsupportedEngines.add(key);
+        await stopAndRemoveContainer(container, 0);
+        container = null;
       }
     }
     container = started.container;
     const data = await container.wait();
     started.endStreams();
 
-    let stdout = "";
-    let stderr = "";
+    let output = { stdout: "", stderr: "" };
     try {
-      const res = await waitWithTimeout(started.logPromise, 2000);
-      stdout = res.stdout || "";
-      stderr = res.stderr || "";
+      // Give the log streams 2 s to drain after the container exits.
+      let timer;
+      output = await Promise.race([
+        started.logPromise,
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), 2000); }),
+      ]).finally(() => clearTimeout(timer));
     } catch (err) {
       console.debug("log drain timeout or error:", err && err.message);
     }
-    return { StatusCode: data.StatusCode, stdout, stderr };
+    return { StatusCode: data.StatusCode, stdout: output.stdout || "", stderr: output.stderr || "" };
   } finally {
     await stopAndRemoveContainer(container);
   }
@@ -245,14 +150,9 @@ function resetInitSupportForTests() {
 }
 
 module.exports = {
-  STOP_TIMEOUT_SECONDS,
   buildCreateConfig,
   classifyRunEnd,
-  ignorableRemoveError,
-  ignorableStopError,
-  isInitError,
   launchContainer,
   resetInitSupportForTests,
   stopAndRemoveContainer,
-  waitWithTimeout,
 };

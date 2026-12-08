@@ -123,9 +123,7 @@ export default {
       const folder = this.$store.state.Qcheck.folderPath;
       const format = this.$store.state.Qcheck.fileExtension;
       // FastQC and MultiQC run as the same, probed container user.
-      const userLock = createUserLock((image) =>
-        this.$store.dispatch("resolveContainerUser", { fallbackImage: image })
-      );
+      const userLock = createUserLock(() => this.$store.dispatch("resolveContainerUser"));
 
       try {
         const fastqcResult = await this.runContainer({
@@ -192,7 +190,7 @@ export default {
 
       await this.$store.dispatch("imageCheck", imageName);
       await this.$store.dispatch("clearContainerConflicts", containerName);
-      const userMode = await userLock.get(imageName);
+      const userMode = await userLock.get();
 
       const memory = this.$store.state.dockerInfo.MemTotal;
       const nanoCpus = Math.round(
