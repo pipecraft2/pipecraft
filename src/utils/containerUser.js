@@ -24,7 +24,7 @@ const PROBE_MOUNT = "/pipecraft-probe";
 const ROOT_USER = "0:0";
 const PROBE_TIMEOUT_MS = 60000;
 
-const cache = new Map(); // engine type + socket -> mode (only clean results)
+const cache = new Map(); // engineId -> mode (only clean results)
 const inflight = new Map(); // same key -> running probe, shared by concurrent callers
 let probeCounter = 0;
 
@@ -49,11 +49,6 @@ function probeAttempts(uid, gid) {
     { id: "root", user: ROOT_USER, usernsHost: false },
     { id: "host-user-userns-host", user: hostUser, usernsHost: true },
   ];
-}
-
-function engineKey(runtime) {
-  const o = runtime?.options || {};
-  return `${runtime?.engine || "unknown"}|${o.socketPath || [o.protocol, o.host, o.port].filter(Boolean).join(":")}`;
 }
 
 /** dockerode create options for a container running as `mode`. */
@@ -199,7 +194,7 @@ async function probeContainerUser({
 
 /** Cached probe for the active engine. Blocked and offline results are not cached. */
 async function ensureContainerUser({ docker, runtime, probe = probeContainerUser, ...rest }) {
-  const key = engineKey(runtime);
+  const key = require("./containerRuntime").engineId(runtime);
   if (cache.has(key)) return cache.get(key);
   if (!inflight.has(key)) {
     inflight.set(key, probe({ docker, runtime, ...rest }).finally(() => inflight.delete(key)));

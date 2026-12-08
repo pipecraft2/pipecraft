@@ -117,11 +117,9 @@ async function pingRuntime(candidate, timeout = 5000) {
   if (!candidate?.options) {
     return null;
   }
-  const Docker = require("dockerode");
-  const docker = new Docker({ ...candidate.options, timeout });
-  const version = await docker.version();
+  const version = await getDocker(candidate, { timeout }).version();
   const engine = identifyEngineFromVersion(version) || candidate.engine;
-  return { ...candidate, engine };
+  return { ...candidate, engine, version: version?.Version || "" };
 }
 
 // Polls until the engine answers. Pings the known address and re-detects only
@@ -1154,36 +1152,6 @@ function summarizeRuntimes(docker, podman) {
 }
 
 // Candidates for a chosen engine. Unset preference returns none — do not guess.
-function listRuntimeCandidates(preference = readRuntimePreference()) {
-  if (preference === "docker") {
-    const docker = tryResolveDocker();
-    return docker ? [docker] : [];
-  }
-  if (preference === "podman") {
-    const podman = tryResolvePodman();
-    return podman ? [podman] : [];
-  }
-  return [];
-}
-
-// Sync pick of the preferred/available engine (used by $docker getter).
-function resolveContainerRuntimeSync(forceRefresh = false) {
-  if (!forceRefresh && cachedRuntime) {
-    return cachedRuntime;
-  }
-
-  const preference = readRuntimePreference();
-  const candidates = listRuntimeCandidates(preference);
-  if (candidates.length === 0) {
-    const wanted =
-      preference === "podman" ? "Podman" : preference === "docker" ? "Docker" : "Docker or Podman";
-    throw new Error(`${wanted} is not installed or its socket could not be located.`);
-  }
-
-  cachedRuntime = candidates[0];
-  return cachedRuntime;
-}
-
 function setCachedRuntime(runtime) {
   cachedRuntime = runtime || null;
   if (runtime?.engine) {
@@ -1195,18 +1163,21 @@ function clearRuntimeCache() {
   cachedRuntime = null;
 }
 
-function setRuntimePreference(preference) {
-  persistRuntimePreference(preference);
-  clearRuntimeCache();
-  return preference;
-}
-
 function getCachedRuntime() {
   return cachedRuntime;
 }
 
-function getDockerodeOptionsFromContextSync() {
-  return getResolvedDockerodeOptions();
+// The one place dockerode clients are made (UI, store, probe, ping).
+function getDocker(runtime = cachedRuntime, extra = {}) {
+  const Docker = require("dockerode");
+  return new Docker({ ...(runtime?.options || getResolvedDockerodeOptions()), ...extra });
+}
+
+// Identity of an engine connection: caches (container user, Init support) key on it.
+function engineId(runtime) {
+  const o = runtime?.options || {};
+  const endpoint = o.socketPath || [o.protocol, o.host, o.port].filter(Boolean).join(":");
+  return [runtime?.engine || "unknown", endpoint, runtime?.version || ""].join("|");
 }
 
 // Options object for `new Docker(...)`. Only the engine we connected to —
@@ -1552,23 +1523,20 @@ module.exports = {
   detectionIsStale,
   detectRuntimes,
   engineDisplayName,
+  engineId,
   ensureDockerRuntime,
   ensurePodmanRuntime,
   dockerDesktopWindowsExe,
   findExecutable,
   getCachedRuntime,
-  getDockerodeOptionsFromContextSync,
+  getDocker,
   getKnownRuntime,
-  getResolvedDockerodeOptions,
   identifyEngineFromVersion,
-  listRuntimeCandidates,
   parseHostToOptions,
   pingRuntime,
   persistRuntimePreference,
   prepareBindMounts,
   readRuntimePreference,
-  resolveContainerRuntimeSync,
   setCachedRuntime,
-  setRuntimePreference,
   writeWslResourceConfig,
 };

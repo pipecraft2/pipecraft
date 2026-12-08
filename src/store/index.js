@@ -14,7 +14,7 @@ import {
   ensurePodmanRuntime,
   getCachedRuntime,
   getKnownRuntime,
-  getResolvedDockerodeOptions,
+  getDocker,
   pingRuntime,
   persistRuntimePreference,
   readRuntimePreference,
@@ -27,13 +27,6 @@ var _ = require("lodash");
 const Swal = require("sweetalert2");
 const slash = require("slash");
 const { dialog } = require("@electron/remote");
-
-// Build a dockerode client for the currently selected Docker/Podman runtime.
-function getDockerInstance(runtime = getCachedRuntime()) {
-  const Docker = require("dockerode");
-  const options = runtime?.options || getResolvedDockerodeOptions();
-  return new Docker(options);
-}
 
 // Bumped whenever an engine is activated, so a status check that started earlier
 // does not overwrite the newer result when its slow ping finally returns.
@@ -7068,7 +7061,7 @@ export default new Vuex.Store({
       }
     },
     async imageCheck({ commit }, imageName) {
-      const docker = getDockerInstance();
+      const docker = getDocker();
       console.log(imageName);
 
       // Force amd64 everywhere: PipeCraft's published images are amd64-only,
@@ -7137,7 +7130,7 @@ export default new Vuex.Store({
     },
     async clearContainerConflicts(_, Hostname) {
       console.log(Hostname);
-      const docker = getDockerInstance()
+      const docker = getDocker()
       let container = docker.getContainer(Hostname);
       let nameConflicts = await container
         .remove({ force: true })
@@ -7319,7 +7312,7 @@ export default new Vuex.Store({
         state.dockerInfo.MemTotal = os.totalmem()
       } else {
         try {
-          const docker = getDockerInstance()
+          const docker = getDocker()
           const info = await docker.info();
           commit("setDockerInfo", info);
         } catch (error) {
@@ -7337,7 +7330,7 @@ export default new Vuex.Store({
       if (!runtime?.options) {
         throw new Error("No container engine is connected. Choose Docker or Podman in Resource Manager.");
       }
-      const mode = await ensureContainerUser({ docker: getDockerInstance(runtime), runtime });
+      const mode = await ensureContainerUser({ docker: getDocker(runtime), runtime });
       if (getCachedRuntime() === runtime) {
         commit("setContainerUser", mode);
       }

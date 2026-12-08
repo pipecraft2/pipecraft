@@ -10,6 +10,7 @@
  */
 const { PassThrough } = require("stream");
 const { applyUserMode } = require("./containerUser");
+const { engineId, getCachedRuntime } = require("./containerRuntime");
 
 const STOP_TIMEOUT_SECONDS = 10;
 const initUnsupportedEngines = new Set();
@@ -107,7 +108,7 @@ async function createAttachStart(docker, createConfig, handleStreams, shouldAbor
  * to `{ stdout, stderr }` once both streams end. Binds must be prepared already.
  */
 async function launchContainer(docker, spec, { userMode, handleStreams, shouldAbort = null }) {
-  const key = [docker?.modem?.socketPath, docker?.modem?.host, docker?.modem?.port].join("|");
+  const key = engineId(getCachedRuntime());
   let container = null;
   try {
     let started;
