@@ -579,8 +579,8 @@ export default {
         envVariables.push(stringify(varObj).replace(/(\r\n|\n|\r)/gm, ""));
       });
       let dataInfo = {
-        cores: this.$store.state.dockerInfo.NCPU,
-        memoryBytes: this.$store.state.dockerInfo.MemTotal,
+        cores: this.$store.getters.containerResources.NCPU,
+        memoryBytes: this.$store.getters.containerResources.MemTotal,
         workingDir: this.$store.state.workingDir,
         fileFormat: this.$store.state.data.fileFormat,
         readType: this.$store.state.data.readType,

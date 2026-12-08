@@ -75,7 +75,11 @@ export default new Vuex.Store({
       '.fastq', '.fasta', '.fq', '.fa', '.txt',
       '.fastq.gz', '.fasta.gz', '.fq.gz', '.fa.gz', '.txt.gz'
     ],
+    // dockerInfo: CPU/RAM chosen for workflow containers (Resource Manager);
+    // follows engineCapacity (the engine's /info) until the user changes it.
     dockerInfo: { NCPU: 1, MemTotal: 1073741824 },
+    engineCapacity: { NCPU: 0, MemTotal: 0 },
+    resourcesChosen: false,
     dockerStatus: "",
     // Default engine (docker/podman/unset) vs what this session connected to.
     containerRuntime: {
@@ -6382,6 +6386,13 @@ export default new Vuex.Store({
   },
   getters: {
     isDockerActive: state => state.dockerStatus === "running",
+    // What a container gets: the chosen CPU/RAM, capped at what the engine
+    // has (a VM engine may have fewer CPUs than the host, and Docker rejects
+    // a larger NanoCpus). Win/mac may choose more, applied by a VM restart.
+    containerResources: ({ dockerInfo: chosen, engineCapacity: cap }) => ({
+      NCPU: cap.NCPU ? Math.min(chosen.NCPU, cap.NCPU) : chosen.NCPU,
+      MemTotal: cap.MemTotal ? Math.min(chosen.MemTotal, cap.MemTotal) : chosen.MemTotal,
+    }),
     activeEngine: state => state.containerRuntime.active,
     sessionEngine: state => state.containerRuntime.sessionEngine,
     bothEnginesDetected: state =>
@@ -6586,12 +6597,17 @@ export default new Vuex.Store({
     },
     setNCPU(state, value) {
       state.dockerInfo.NCPU = value;
+      state.resourcesChosen = true;
     },
     setMemTotal(state, value) {
       state.dockerInfo.MemTotal = value;
+      state.resourcesChosen = true;
     },
-    setDockerInfo(state, info) {
-      state.dockerInfo = info;
+    setEngineCapacity(state, { NCPU, MemTotal }) {
+      state.engineCapacity = { NCPU, MemTotal };
+      if (!state.resourcesChosen) {
+        state.dockerInfo = { NCPU, MemTotal };
+      }
     },
     activatePullLoader(state) {
       state.pullLoader.active = true;
@@ -7136,7 +7152,7 @@ export default new Vuex.Store({
     },
     // One container of a run (Run.vue and the QC view): image, name conflicts,
     // the run's locked user, then the shared launch path. Removes it on exit.
-    async runContainer({ state, dispatch }, { userLock, log, sanitizeChunk, env = [], binds = [], ...spec }) {
+    async runContainer({ state, getters, dispatch }, { userLock, log, sanitizeChunk, env = [], binds = [], ...spec }) {
       await dispatch("imageCheck", spec.imageName);
       await dispatch("clearContainerConflicts", spec.containerName);
       const userMode = await userLock.get();
@@ -7152,8 +7168,8 @@ export default new Vuex.Store({
           env: [`fileFormat=${state.data.fileFormat}`, `readType=${state.data.readType}`, ...env],
           binds: prepareBindMounts(binds),
           hostConfig: applyEngineHostConfig({
-            Memory: state.dockerInfo.MemTotal,
-            NanoCpus: Math.round(Number(state.dockerInfo.NCPU) * 1e9),
+            Memory: getters.containerResources.MemTotal,
+            NanoCpus: Math.round(Number(getters.containerResources.NCPU) * 1e9),
           }),
         },
         {
@@ -7255,7 +7271,7 @@ export default new Vuex.Store({
         throw error;
       }
     },
-    async generateFunBarONTConfig({state}) {
+    async generateFunBarONTConfig({ state, getters }) {
       try {
         // Get inputs from different sections
         const pipelineConfig = state.FunBarONT[0];  // pipeline options section
@@ -7276,7 +7292,7 @@ export default new Vuex.Store({
         const useItsx = pipelineConfig.Inputs.find(i => i.name === 'use_itsx')?.value ?? true;
         const outputAllPolished = pipelineConfig.Inputs.find(i => i.name === 'output_all_polished_seqs')?.value ?? false;
         const relAbuThreshold = pipelineConfig.Inputs.find(i => i.name === 'rel_abu_threshold')?.value ?? 10;
-        const cpuThreads = state.dockerInfo?.NCPU ?? 8;
+        const cpuThreads = getters.containerResources.NCPU;
         const medakaModel = pipelineConfig.Inputs.find(i => i.name === 'medaka_model')?.value || "r1041_e82_400bps_hac_variant_v4.3.0";
         const chopperQuality = pipelineConfig.Inputs.find(i => i.name === 'chopper_quality')?.value ?? 10;
         const chopperMinLength = pipelineConfig.Inputs.find(i => i.name === 'chopper_min_read_length')?.value ?? 150;
@@ -7341,21 +7357,15 @@ export default new Vuex.Store({
         throw error;
       }
     },
-    async fetchDockerInfo({ commit, state }) {
-      if (state.OStype === 'Linux') {
-        state.dockerInfo.NCPU = os.cpus().length
-        state.dockerInfo.MemTotal = os.totalmem()
-      } else {
-        try {
-          const docker = getDocker()
-          const info = await docker.info();
-          commit("setDockerInfo", info);
-        } catch (error) {
-          // Leave dockerInfo unchanged. Workflows cannot start while the engine
-          // is inactive; resources are refreshed when status monitoring sees
-          // it become "running" (and again when opening Resource Manager).
-          console.error("Failed to fetch container engine info:", error);
-        }
+    async fetchDockerInfo({ commit }) {
+      try {
+        const { NCPU, MemTotal } = await getDocker().info();
+        commit("setEngineCapacity", { NCPU, MemTotal });
+      } catch (error) {
+        // Leave the values unchanged. Workflows cannot start while the engine
+        // is inactive; resources are refreshed when status monitoring sees
+        // it become "running" (and again when opening Resource Manager).
+        console.error("Failed to fetch container engine info:", error);
       }
     },
     // Which user containers run as on the active engine (measured once per

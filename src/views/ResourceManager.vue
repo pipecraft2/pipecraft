@@ -265,6 +265,14 @@ export default {
         this.$store.commit("setMemTotal", value * 1024 ** 3);
       },
     },
+    // Slider limits: the host on Win/mac (the VM can grow), the engine on Linux.
+    processors() {
+      return (!this.showApplyRestart && this.$store.state.engineCapacity.NCPU) || CPU;
+    },
+    memory() {
+      const cap = this.$store.state.engineCapacity.MemTotal;
+      return !this.showApplyRestart && cap ? Number((cap / 1024 ** 3).toFixed(0)) : MEM;
+    },
     resourceEngine() {
       return this.selectedEngine;
     },
@@ -312,8 +320,6 @@ export default {
   },
   data() {
     return {
-      processors: CPU,
-      memory: MEM,
       cacheEntries: [],
       selectedCacheEntries: [],
       cacheHeaders: [
