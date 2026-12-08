@@ -116,6 +116,8 @@ export default new Vuex.Store({
     // Set by the Stop button; the running workflow treats whatever exit
     // follows as "stopped" and starts no further steps.
     stopRequested: false,
+    // Number of workflow runs that have started but not fully ended.
+    workflowRunCount: 0,
     runInfo: {
       active: false,
       type: null,
@@ -6601,7 +6603,12 @@ export default new Vuex.Store({
     deactivatePullLoader(state) {
       state.pullLoader.active = false;
     },
-    // runInfo: { active: false, type: null, step: null, nrOfSteps: null },
+    addWorkflowRun(state) {
+      state.workflowRunCount += 1;
+    },
+    removeWorkflowRun(state) {
+      state.workflowRunCount = Math.max(0, state.workflowRunCount - 1);
+    },
     setStopRequested(state, value) {
       state.stopRequested = Boolean(value);
     },

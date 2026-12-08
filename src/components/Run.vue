@@ -65,6 +65,7 @@ export default {
     isButtonDisabled() {
       return this.isDockerStopped ||
              this.isNoFilesSelected ||
+             this.workflowInProgress ||
              this.isWorkflowNotReady;
     },
 
@@ -74,6 +75,11 @@ export default {
 
     isDockerStopped() {
       return !this.isDockerActive;
+    },
+
+    // A run (or its Stop) has not fully unwound yet, e.g. still pulling.
+    workflowInProgress() {
+      return this.$store.state.workflowRunCount > 0;
     },
 
     isNoFilesSelected() {
@@ -134,6 +140,9 @@ export default {
     },
 
     handleStartClick() {
+      if (this.workflowInProgress) {
+        return;
+      }
       const { workflowName } = this.$route.params;
 
       if (!workflowName) {
@@ -220,6 +229,7 @@ export default {
         },
         {
           userMode,
+          shouldAbort: () => this.$store.state.stopRequested,
           handleStreams: (stdoutStream, stderrStream) =>
             this.handleDemuxedStreams(stdoutStream, stderrStream, log, sanitizeChunk),
         }
@@ -234,6 +244,19 @@ export default {
       let log = null;
       let started = false;
       const startTime = Date.now();
+      // Counted from the confirmation dialog on, so a second click on Start
+      // cannot open a second run (or reset this one's stop flag) meanwhile.
+      if (this.workflowInProgress) {
+        return;
+      }
+      this.$store.commit("addWorkflowRun");
+      let runEnded = false;
+      const endRun = () => {
+        if (!runEnded) {
+          runEnded = true;
+          this.$store.commit("removeWorkflowRun");
+        }
+      };
 
       try {
         const confirmed = await this.confirmRun(name);
@@ -315,7 +338,13 @@ export default {
             if (typeof step.afterStep === "function") {
               await step.afterStep(runResult);
             }
-            this.$store.commit("resetRunInfo");
+            if (i < steps.length - 1) {
+              // Between steps keep the Stop button: the next step may spend
+              // time pulling its image. finishRun resets it at the end.
+              this.$store.state.runInfo.containerID = null;
+            } else {
+              this.$store.commit("resetRunInfo");
+            }
             continue;
           }
 
@@ -340,6 +369,7 @@ export default {
         if (started) {
           this.finishRun(log, startTime);
         }
+        endRun();
       }
     },
 

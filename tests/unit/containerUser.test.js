@@ -17,7 +17,6 @@ const {
   ensureContainerUser,
   probeContainerUser,
   skipProbeReason,
-  sweepStaleProbeDirs,
 } = require("../../src/utils/containerUser");
 const {
   buildCreateConfig,
@@ -33,10 +32,8 @@ process.on("exit", () => scratchRoots.forEach((r) => fs.rmSync(r, { recursive: t
 function scratchBases() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pc-unit-"));
   scratchRoots.push(root);
-  const hidden = path.join(root, ".cache", "pipecraft");
-  const visible = path.join(root, "home");
-  fs.mkdirSync(visible, { recursive: true });
-  return { root, probeBases: { hidden: [hidden], visible: [visible] }, hidden, visible };
+  const cache = path.join(root, ".cache", "pipecraft");
+  return { root, probeBases: [cache], cache };
 }
 const FAST = { pullMs: 50, attemptMs: 50, engineMs: 50 };
 
@@ -355,11 +352,10 @@ test("a hung probe container times out, is force-removed, and leaves no probe di
   assert.equal(mode.blocked, true);
   assert.ok(mode.history.every((h) => h.outcome === OUTCOME.ERROR));
   assert.match(mode.history[0].detail, /timed out/);
-  // 3 attempts in the hidden dir + 3 in the visible retry dir, all removed.
-  assert.equal(docker.created.length, 6);
+  // A timeout stops further attempts (L2), so only one container was tried.
+  assert.equal(docker.created.length, 1);
   assert.deepEqual(new Set(docker.removed), new Set(docker.created.map((c) => c.name)));
-  assert.deepEqual(fs.readdirSync(bases.hidden), []);
-  assert.deepEqual(fs.readdirSync(bases.visible), []);
+  assert.deepEqual(fs.readdirSync(bases.cache), []);
   assert.match(mode.error, /could not run its small test container/);
 });
 
@@ -396,27 +392,6 @@ test("background probe never pulls busybox and caches nothing when it is missing
   assert.equal(docker.pulls.length, 1, "the run pulls busybox");
 });
 
-test("all attempts erroring in the hidden dir retries once in a visible $HOME dir (S4)", { skip: process.platform === "win32" }, async () => {
-  const bases = scratchBases();
-  // Like snap Docker: hidden paths are invisible to the engine.
-  const docker = fakeDocker({
-    writes: (c) => c.User === "0:0",
-    failCreate: (c) => c.HostConfig.Binds[0].includes(`${path.sep}.cache${path.sep}`),
-  });
-  const mode = await probeContainerUser({
-    docker,
-    runtime: { engine: "docker", options: { socketPath: "/var/snap/docker/docker.sock" } },
-    platform: "linux",
-    ids: realIds(),
-    prepareBinds: (b) => b,
-    probeBases: bases.probeBases,
-  });
-  assert.equal(mode.blocked, false);
-  assert.equal(mode.user, "0:0");
-  assert.ok(mode.probeDir.startsWith(path.join(bases.visible, "pipecraft-probe-tmp-")));
-  assert.equal(mode.history.filter((h) => h.outcome === OUTCOME.ERROR).length, 3);
-  assert.deepEqual(fs.readdirSync(bases.visible), [], "visible probe dir removed again");
-});
 
 test("engine identity is part of the cache key (N4)", async () => {
   clearContainerUserCache();
@@ -434,19 +409,6 @@ test("engine identity is part of the cache key (N4)", async () => {
   assert.equal(probes, 2, "turning on userns-remap re-probes");
 });
 
-test("stale probe dirs older than an hour are swept (N2)", () => {
-  const bases = scratchBases();
-  fs.mkdirSync(bases.hidden, { recursive: true });
-  const old = path.join(bases.hidden, "user-probe-old");
-  const fresh = path.join(bases.hidden, "user-probe-fresh");
-  const other = path.join(bases.hidden, "keep-me");
-  [old, fresh, other].forEach((d) => fs.mkdirSync(d));
-  const twoHoursAgo = (Date.now() - 2 * 3600 * 1000) / 1000;
-  fs.utimesSync(old, twoHoursAgo, twoHoursAgo);
-  fs.utimesSync(other, twoHoursAgo, twoHoursAgo);
-  sweepStaleProbeDirs([bases.hidden]);
-  assert.deepEqual(fs.readdirSync(bases.hidden).sort(), ["keep-me", "user-probe-fresh"]);
-});
 
 function fakeContainer({ stopError, removeErrors = [] } = {}) {
   const calls = [];
@@ -539,4 +501,152 @@ test("launchContainer retries without Init when the engine has no init binary (S
   assert.equal(configs.length, 3, "Init is skipped for the rest of the session");
   assert.equal(configs[2].HostConfig.Init, undefined);
   resetInitSupportForTests();
+});
+
+// ---- second review ----------------------------------------------------------
+
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Fake engine that keeps a set of existing containers, so a leak is visible.
+// `createDelay` makes createContainer resolve late.
+function trackingDocker({ createDelay = 0, hangWait = false } = {}) {
+  const existing = new Set();
+  const started = [];
+  const log = [];
+  return {
+    existing,
+    started,
+    log,
+    version: async () => ({ Version: "5.4.2" }),
+    getImage: () => ({ inspect: async () => ({}) }),
+    getContainer: (name) => ({
+      remove: async () => {
+        log.push(`remove-by-name ${name} exists=${existing.has(name)}`);
+        existing.delete(name);
+      },
+    }),
+    createContainer: async (config) => {
+      if (createDelay) await sleepMs(createDelay);
+      existing.add(config.name);
+      log.push(`created ${config.name}`);
+      return {
+        start: async () => {
+          started.push(config.name);
+          log.push(`start ${config.name}`);
+        },
+        wait: async () => (hangWait ? new Promise(() => {}) : { StatusCode: 1 }),
+        remove: async () => {
+          log.push(`remove ${config.name}`);
+          existing.delete(config.name);
+        },
+      };
+    },
+  };
+}
+
+const probeOpts = (docker, bases, timeouts) => ({
+  docker,
+  runtime: { engine: "docker", options: { socketPath: "/var/run/docker.sock" } },
+  platform: "linux",
+  ids: realIds(),
+  prepareBinds: (b) => b,
+  probeBases: bases.probeBases,
+  timeouts,
+});
+
+test("a probe timeout while createContainer is in flight never starts the late container and removes it (M1)", { skip: process.platform === "win32" }, async () => {
+  const bases = scratchBases();
+  const docker = trackingDocker({ createDelay: 300 });
+  const mode = await probeContainerUser(probeOpts(docker, bases, { pullMs: 1000, attemptMs: 80, engineMs: 1000 }));
+  assert.equal(mode.blocked, true);
+  assert.equal(mode.history.length, 1, "a timeout stops further attempts");
+  assert.equal(mode.history[0].timedOut, true);
+  await sleepMs(700); // let the late creates resolve
+  assert.deepEqual(docker.started, [], "late containers are not started");
+  assert.equal(docker.existing.size, 0, `no leaked containers: ${docker.log.join(" | ")}`);
+  assert.deepEqual(fs.readdirSync(bases.cache), [], "probe folder removed");
+});
+
+test("after a probe timeout no further attempts are made, in the cache dir either (L2)", { skip: process.platform === "win32" }, async () => {
+  const bases = scratchBases();
+  const docker = trackingDocker({ hangWait: true });
+  const mode = await probeContainerUser(probeOpts(docker, bases, { pullMs: 1000, attemptMs: 60, engineMs: 1000 }));
+  assert.equal(mode.blocked, true);
+  assert.equal(docker.existing.size, 0);
+  // Exactly one create: no attempt 2/3 and no visible-folder retry.
+  const tried = new Set(docker.log.flatMap((l) => l.match(/pipecraft-user-probe-[\w-]+/) || []));
+  assert.equal(tried.size, 1, docker.log.join(" | "));
+  assert.deepEqual(fs.readdirSync(bases.cache), []);
+});
+
+function launchDocker({ createDelay = 0 } = {}) {
+  const { PassThrough } = require("stream");
+  const events = [];
+  return {
+    events,
+    createContainer: async () => {
+      if (createDelay) await sleepMs(createDelay);
+      events.push("created");
+      const attach = new PassThrough();
+      return {
+        modem: { demuxStream: () => {} },
+        attach: async () => attach,
+        start: async () => events.push("started"),
+        wait: async () => {
+          attach.end();
+          return { StatusCode: 0 };
+        },
+        stop: async () => events.push("stopped"),
+        remove: async () => events.push("removed"),
+      };
+    },
+  };
+}
+const drainStreams = (o, e) => {
+  o.end();
+  e.end();
+  return Promise.resolve({ stdout: "", stderr: "" });
+};
+
+test("Stop pressed while the workflow container is being created: it is removed without starting (L3)", async () => {
+  resetInitSupportForTests();
+  const docker = launchDocker({ createDelay: 100 });
+  let stopRequested = false;
+  setTimeout(() => {
+    stopRequested = true;
+  }, 30);
+  await assert.rejects(
+    launchContainer(
+      docker,
+      { imageName: "img", containerName: "c", binds: [] },
+      { userMode: { user: "0:0", blocked: false }, handleStreams: drainStreams, shouldAbort: () => stopRequested }
+    ),
+    (err) => err.stopped === true
+  );
+  assert.ok(!docker.events.includes("started"), docker.events.join(","));
+  assert.ok(docker.events.includes("removed"), docker.events.join(","));
+});
+
+test("Stop pressed while the workflow container is starting: it is stopped right away (L3)", async () => {
+  resetInitSupportForTests();
+  const docker = launchDocker();
+  const original = docker.createContainer;
+  let stopRequested = false;
+  docker.createContainer = async (config) => {
+    const c = await original(config);
+    c.start = async () => {
+      docker.events.push("started");
+      stopRequested = true; // user clicks Stop while start is in flight
+    };
+    return c;
+  };
+  await assert.rejects(
+    launchContainer(
+      docker,
+      { imageName: "img", containerName: "c", binds: [] },
+      { userMode: { user: "0:0", blocked: false }, handleStreams: drainStreams, shouldAbort: () => stopRequested }
+    ),
+    (err) => err.stopped === true
+  );
+  assert.ok(docker.events.includes("stopped") && docker.events.includes("removed"), docker.events.join(","));
 });

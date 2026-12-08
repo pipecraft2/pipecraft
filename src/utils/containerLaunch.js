@@ -18,7 +18,13 @@ const { applyUserMode } = require("./containerUser");
 
 const STOP_TIMEOUT_SECONDS = 10;
 
-let initUnsupported = false;
+// Engines (by dockerode connection) that have no init binary.
+const initUnsupportedEngines = new Set();
+
+function engineKeyOf(docker) {
+  const o = (docker && docker.modem) || {};
+  return [o.socketPath || "", o.host || "", o.port || "", o.protocol || ""].join("|");
+}
 
 function errorText(err) {
   return String((err && (err.json?.message || err.message)) || err || "");
@@ -124,9 +130,7 @@ function buildCreateConfig(spec, userMode, { init = true } = {}) {
 
 /** The engine could not find/run its init binary (docker-init, catatonit). */
 function isInitError(err) {
-  return /docker-init|catatonit|tini|\binit\b.*(not found|no such file)|(not found|no such file).*\binit\b/i.test(
-    errorText(err)
-  );
+  return /docker-init|catatonit|\btini\b|container-init binary/i.test(errorText(err));
 }
 
 /**
@@ -145,9 +149,26 @@ function classifyRunEnd({ stopRequested = false, statusCode = null, error = null
   return "error";
 }
 
-async function createAttachStart(docker, createConfig, handleStreams) {
+async function createAttachStart(docker, createConfig, handleStreams, shouldAbort) {
   const container = await docker.createContainer(createConfig);
   try {
+    const abortError = () => {
+      const error = new Error("Workflow stopped");
+      error.stopped = true;
+      return error;
+    };
+    // Stop pressed while this container was being created: the Stop button's
+    // own stop call got "no such container". Remove it without starting it.
+    if (shouldAbort && shouldAbort()) {
+      throw abortError();
+    }
+    const abortIfRequested = async () => {
+      if (shouldAbort && shouldAbort()) {
+        // Also stops a start that raced with the Stop button's own stop call.
+        await stopAndRemoveContainer(container, 0);
+        throw abortError();
+      }
+    };
     const attachStream = await container.attach({ stream: true, stdout: true, stderr: true });
     const stdoutStream = new PassThrough();
     const stderrStream = new PassThrough();
@@ -159,7 +180,12 @@ async function createAttachStart(docker, createConfig, handleStreams) {
     attachStream.on("end", endStreams);
     attachStream.on("close", endStreams);
     const logPromise = handleStreams(stdoutStream, stderrStream);
+    // Stop pressed during attach: do not start it.
+    if (shouldAbort && shouldAbort()) {
+      throw abortError();
+    }
     await container.start();
+    await abortIfRequested();
     return { container, logPromise, endStreams };
   } catch (err) {
     err.container = container;
@@ -172,23 +198,24 @@ async function createAttachStart(docker, createConfig, handleStreams) {
  * `handleStreams(stdout, stderr)` must resolve to `{ stdout, stderr }` once
  * both streams end. Binds must already be prepared for the engine.
  */
-async function launchContainer(docker, spec, { userMode, handleStreams }) {
+async function launchContainer(docker, spec, { userMode, handleStreams, shouldAbort = null }) {
   let container = null;
+  const engineKey = engineKeyOf(docker);
   try {
     let started;
-    const useInit = !initUnsupported;
+    const useInit = !initUnsupportedEngines.has(engineKey);
     try {
-      started = await createAttachStart(docker, buildCreateConfig(spec, userMode, { init: useInit }), handleStreams);
+      started = await createAttachStart(docker, buildCreateConfig(spec, userMode, { init: useInit }), handleStreams, shouldAbort);
     } catch (err) {
-      if (!useInit || !isInitError(err)) {
+      if (!useInit || err.stopped || !isInitError(err)) {
         container = err.container || null;
         throw err;
       }
       console.warn("Container engine has no init binary; running without Init:", errorText(err));
-      initUnsupported = true;
+      initUnsupportedEngines.add(engineKey);
       await stopAndRemoveContainer(err.container, 0);
       try {
-        started = await createAttachStart(docker, buildCreateConfig(spec, userMode, { init: false }), handleStreams);
+        started = await createAttachStart(docker, buildCreateConfig(spec, userMode, { init: false }), handleStreams, shouldAbort);
       } catch (retryErr) {
         container = retryErr.container || null;
         throw retryErr;
@@ -214,7 +241,7 @@ async function launchContainer(docker, spec, { userMode, handleStreams }) {
 }
 
 function resetInitSupportForTests() {
-  initUnsupported = false;
+  initUnsupportedEngines.clear();
 }
 
 module.exports = {

@@ -16,10 +16,6 @@
  *                                     (Docker daemon with userns-remap)
  *   4. otherwise block runs with a clear error.
  *
- * If every attempt failed to even run (engine error, not a measurement) in the
- * hidden ~/.cache/pipecraft folder, the probe is retried once in a visible
- * folder under $HOME, because snap-confined Docker cannot see hidden paths.
- *
  * On Windows and macOS hosts the engine runs inside a VM and file sharing
  * makes every written file appear as the host user's, so ownership cannot be
  * measured; 0:0 is used without probing. The same applies to remote engines
@@ -33,7 +29,8 @@
  *
  * Every engine call is bounded by a timeout: a busybox pull that times out is
  * treated like being offline (the first run probes with its own image), and a
- * probe attempt that times out counts as an engine error.
+ * probe attempt that times out counts as an engine error, and no further
+ * attempts are made, so a stalled engine cannot multiply the wait.
  *
  * Plain CommonJS with no Electron/Vue imports so the decision logic can be
  * unit tested with plain Node.
@@ -46,9 +43,7 @@ const path = require("path");
 const PROBE_IMAGE = "docker.io/library/busybox:1.36";
 const PROBE_MOUNT = "/pipecraft-probe";
 const ROOT_USER = "0:0";
-const PROBE_DIR_PREFIX = "user-probe-";
-const VISIBLE_PROBE_DIR_PREFIX = "pipecraft-probe-tmp-";
-const STALE_PROBE_DIR_MS = 60 * 60 * 1000;
+const PROBE_DIR_PREFIX = "pipecraft-user-probe-";
 
 const DEFAULT_TIMEOUTS = {
   pullMs: 30000, // busybox pull; on timeout probe with the workflow image
@@ -111,6 +106,7 @@ function makeMode(attempt, extra = {}) {
 }
 
 /** True when no attempt produced a measurement (all engine errors). */
+
 function allErrored(history) {
   return history.length > 0 && history.every((h) => h.outcome === OUTCOME.ERROR);
 }
@@ -132,9 +128,13 @@ async function decideContainerUser({ hostUid, hostGid, runAttempt }) {
     }
     const outcome = typeof result === "string" ? result : result?.outcome;
     const detail = typeof result === "object" && result ? result.detail || "" : "";
-    history.push({ attempt: attempt.id, user: attempt.user, usernsHost: attempt.usernsHost, outcome, detail });
+    const timedOut = typeof result === "object" && result ? Boolean(result.timedOut) : false;
+    history.push({ attempt: attempt.id, user: attempt.user, usernsHost: attempt.usernsHost, outcome, detail, timedOut });
     if (outcome === OUTCOME.OWNED) {
       return makeMode(attempt, { source: "probe", history });
+    }
+    if (timedOut) {
+      break;
     }
   }
   return {
@@ -161,8 +161,8 @@ function blockedMessage(history) {
       "PipeCraft could not run its small test container to find out which user " +
       "workflows should run as, so workflows are blocked for now. Check that the " +
       "container engine is running and can pull or use the busybox image, and " +
-      "that it can access folders in your home directory (snap-installed Docker " +
-      `cannot see hidden folders such as ~/.cache). Starting a run tries again. Tried ${tried}.`
+      "that it can access folders in your home directory. Starting a run tries " +
+      `again. Tried ${tried}.`
     );
   }
   return (
@@ -251,35 +251,7 @@ function currentIds() {
 
 function defaultProbeBases(home = os.homedir()) {
   const cacheHome = process.env.XDG_CACHE_HOME || path.join(home, ".cache");
-  return {
-    hidden: [path.join(cacheHome, "pipecraft"), os.tmpdir()],
-    visible: [home],
-  };
-}
-
-/** Remove probe folders left behind by a crash or kill, older than an hour. */
-function sweepStaleProbeDirs(bases, now = Date.now()) {
-  for (const base of bases) {
-    let entries = [];
-    try {
-      entries = fs.readdirSync(base);
-    } catch {
-      continue;
-    }
-    for (const name of entries) {
-      if (!name.startsWith(PROBE_DIR_PREFIX) && !name.startsWith(VISIBLE_PROBE_DIR_PREFIX)) {
-        continue;
-      }
-      const full = path.join(base, name);
-      try {
-        if (now - fs.statSync(full).mtimeMs > STALE_PROBE_DIR_MS) {
-          fs.rmSync(full, { recursive: true, force: true });
-        }
-      } catch {
-        // not ours to worry about
-      }
-    }
-  }
+  return [path.join(cacheHome, "pipecraft"), os.tmpdir()];
 }
 
 // mkdtemp creates the folder with mode 0700: writable by the host user only,
@@ -355,7 +327,7 @@ async function runProbeContainer({ docker, image, attempt, probeDir, hostUid, pr
   const hostFile = path.join(probeDir, fileName);
   const binds = prepareBinds([`${probeDir}:${PROBE_MOUNT}`]);
   probeCounter += 1;
-  // Named, so a container whose create call timed out can still be removed.
+  // Named, so a container whose create call resolves late can still be removed.
   const name = `pipecraft-user-probe-${process.pid}-${Date.now()}-${probeCounter}`;
   const createConfig = {
     Image: image,
@@ -372,22 +344,52 @@ async function runProbeContainer({ docker, image, attempt, probeDir, hostUid, pr
   }
   let container = null;
   let exitCode = null;
+  let aborted = false;
+  // Abort-aware: if the timeout fires while createContainer is still in
+  // flight, the container does not exist yet and cannot be removed. When the
+  // late create resolves, do not start it and remove it right away, so it can
+  // never run against a probe folder that has been deleted.
+  const work = (async () => {
+    const created = await docker.createContainer(createConfig);
+    container = created;
+    if (aborted) {
+      await forceRemove(docker, created, name);
+      return;
+    }
+    await created.start();
+    const data = await created.wait();
+    exitCode = data?.StatusCode;
+  })();
   try {
-    await withTimeout(
-      (async () => {
-        container = await docker.createContainer(createConfig);
-        await container.start();
-        const data = await container.wait();
-        exitCode = data?.StatusCode;
-      })(),
-      timeouts.attemptMs,
-      "probe container"
-    );
+    await withTimeout(work, timeouts.attemptMs, "probe container");
   } catch (error) {
-    return { outcome: OUTCOME.ERROR, detail: error?.message || String(error) };
-  } finally {
+    aborted = true;
     await forceRemove(docker, container, name);
+    // Whichever way the remaining work ends, remove the container once more
+    // after it settles (a late create, or a start that was in flight).
+    work.then(
+      () => forceRemove(docker, container, name),
+      () => forceRemove(docker, container, name)
+    );
+    if (!container) {
+      const entry = { settled: false, promise: null };
+      entry.promise = work.then(
+        () => {
+          entry.settled = true;
+        },
+        () => {
+          entry.settled = true;
+        }
+      );
+      pendingLateCreates.add(entry);
+    }
+    return {
+      outcome: OUTCOME.ERROR,
+      timedOut: error instanceof TimeoutError,
+      detail: error?.message || String(error),
+    };
   }
+  await forceRemove(docker, container, name);
   let fileUid = null;
   try {
     fileUid = fs.statSync(hostFile).uid;
@@ -399,20 +401,75 @@ async function runProbeContainer({ docker, image, attempt, probeDir, hostUid, pr
   return { outcome, detail };
 }
 
-async function probeInDir({ bases, prefix, ...attemptArgs }) {
+// Timed-out probe containers whose create call is still in flight. Such a
+// create may (re)create the bind source folder when it finally resolves.
+// Plain objects with a `settled` flag; entries are dropped once settled.
+const pendingLateCreates = new Set();
+
+function removeProbeDir(probeDir) {
+  try {
+    fs.rmSync(probeDir, { recursive: true, force: true });
+  } catch (error) {
+    console.warn("Could not remove probe folder", probeDir, error?.message || error);
+  }
+}
+
+function pendingLateCreatePromises() {
+  for (const entry of [...pendingLateCreates]) {
+    if (entry.settled) {
+      pendingLateCreates.delete(entry);
+    }
+  }
+  return [...pendingLateCreates].map((entry) => entry.promise);
+}
+
+async function waitForPendingLateCreates(ms) {
+  const pending = pendingLateCreatePromises();
+  if (pending.length === 0) {
+    return true;
+  }
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([Promise.all(pending).then(() => true), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeInDir({ bases, prefix, timeouts = DEFAULT_TIMEOUTS, ...attemptArgs }) {
+  // Wait (bounded) for earlier timed-out probe creates to settle so this
+  // probe's folder is not confused with theirs.
+  if (!(await waitForPendingLateCreates(timeouts.attemptMs))) {
+    return {
+      user: null,
+      usernsHost: false,
+      mode: "unusable",
+      blocked: true,
+      source: "probe",
+      history: [{ attempt: "previous-probe", outcome: OUTCOME.ERROR, timedOut: true, detail: "an earlier probe container is still pending" }],
+      error:
+        "The container engine has not finished an earlier test container yet, so " +
+        "PipeCraft could not check which user workflows should run as. Starting a run tries again.",
+    };
+  }
   const probeDir = makeProbeDir(bases, prefix);
   try {
     const mode = await decideContainerUser({
       hostUid: attemptArgs.hostUid,
       hostGid: attemptArgs.hostGid,
-      runAttempt: (attempt) => runProbeContainer({ ...attemptArgs, attempt, probeDir }),
+      runAttempt: (attempt) => runProbeContainer({ ...attemptArgs, timeouts, attempt, probeDir }),
     });
     return { ...mode, probeDir };
   } finally {
-    try {
-      fs.rmSync(probeDir, { recursive: true, force: true });
-    } catch (error) {
-      console.warn("Could not remove probe folder", probeDir, error?.message || error);
+    removeProbeDir(probeDir);
+    // A timed-out create may still be in flight (and may re-create the bind
+    // source folder). Remove the folder again once that work has settled.
+    const pending = pendingLateCreatePromises();
+    if (pending.length > 0) {
+      Promise.all(pending).then(() => removeProbeDir(probeDir));
     }
   }
 }
@@ -455,7 +512,6 @@ async function probeContainerUser({
     imagePlatform = "linux/amd64";
   }
 
-  sweepStaleProbeDirs([...probeBases.hidden, ...probeBases.visible]);
   const attemptArgs = {
     docker,
     image: probeImage,
@@ -465,16 +521,7 @@ async function probeContainerUser({
     platform: imagePlatform,
     timeouts,
   };
-  let mode = await probeInDir({ bases: probeBases.hidden, prefix: PROBE_DIR_PREFIX, ...attemptArgs });
-  if (mode.blocked && allErrored(mode.history) && probeBases.visible.length) {
-    // The engine may not see hidden folders (snap Docker): retry once in a
-    // visible folder under $HOME. It is removed again right after.
-    const retry = await probeInDir({ bases: probeBases.visible, prefix: VISIBLE_PROBE_DIR_PREFIX, ...attemptArgs });
-    mode = { ...retry, history: [...mode.history, ...retry.history] };
-    if (retry.blocked) {
-      mode.error = blockedMessage(mode.history);
-    }
-  }
+  const mode = await probeInDir({ bases: probeBases, prefix: PROBE_DIR_PREFIX, ...attemptArgs });
   return { ...mode, image: probeImage };
 }
 
@@ -602,6 +649,5 @@ module.exports = {
   probeAttempts,
   probeContainerUser,
   skipProbeReason,
-  sweepStaleProbeDirs,
   withTimeout,
 };
