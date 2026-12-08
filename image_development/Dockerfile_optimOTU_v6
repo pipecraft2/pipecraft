@@ -22,6 +22,12 @@
 # from GitHub; that would silently move off this release.
 
 FROM ubuntu:24.04
+# Containers run as the user PipeCraft measured for the engine (often the host
+# UID, not root), and OptimOTU writes into /optimotu_targets (_targets/,
+# output/, pipeline_options.yaml, _targets.yaml, logs). Every RUN that adds files
+# there ends with the same two `find ... chmod` calls, which only touch entries that are
+# not yet world-writable, i.e. the ones created in that same layer. A separate
+# final `chmod -R` layer would copy the whole tree into a new layer instead.
 
 ENV LANG=C.UTF-8
 ENV LC_ALL=C.UTF-8
@@ -34,7 +40,9 @@ RUN apt-get update && \
     unzip /tmp/optimotu_targets.zip -d /tmp && \
     mv /tmp/optimotu_targets-6.0.1 /optimotu_targets && \
     rm /tmp/optimotu_targets.zip && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* && \
+    find /optimotu_targets -type d ! -perm -0777 -exec chmod a+rwx {} + && \
+    find /optimotu_targets -type f ! -perm -0666 -exec chmod a+rw {} +
 
 # The git tag only has a broken protaxFungi symlink. Replace it with the
 # trained models PipeCraft already uses.
@@ -44,7 +52,9 @@ RUN cd /optimotu_targets && \
     unzip protaxFungi.zip -d /optimotu_targets && \
     wget -O protaxAnimal.zip https://nextcloud.jyu.fi/index.php/s/74p3zTjRjLX76fb/download && \
     unzip protaxAnimal.zip -d /optimotu_targets && \
-    rm protaxFungi.zip protaxAnimal.zip
+    rm protaxFungi.zip protaxAnimal.zip && \
+    find /optimotu_targets -type d ! -perm -0777 -exec chmod a+rwx {} + && \
+    find /optimotu_targets -type f ! -perm -0666 -exec chmod a+rw {} +
 
 RUN cd /optimotu_targets && \
     wget -O FinPROTAX.zip https://github.com/psomervuo/FinPROTAX/archive/refs/heads/main.zip && \
@@ -56,7 +66,9 @@ RUN cd /optimotu_targets && \
     cd protaxAnimal_bin/protaxA_c2 && make && \
     cp classify_v2 classify_info dist_best dist_matrix dist_bipart /optimotu_targets/bin && \
     cd /optimotu_targets && \
-    rm -rf FinPROTAX.zip FinPROTAX protaxAnimal_bin protaxAnimal_bin.zip
+    rm -rf FinPROTAX.zip FinPROTAX protaxAnimal_bin protaxAnimal_bin.zip && \
+    find /optimotu_targets -type d ! -perm -0777 -exec chmod a+rwx {} + && \
+    find /optimotu_targets -type f ! -perm -0666 -exec chmod a+rw {} +
 
 # Fungi outgroup used when the screen is set to UNITE_SHs.
 # The v6 repo has the folder, but not these two files.
@@ -66,7 +78,9 @@ RUN mkdir -p /optimotu_targets/data/sh_matching_data && \
     unzip -j 5dcbe93a-b50c-4ff5-8898-528160c4e593.zip \
       data/shs_out.txt data/sanger_refs_sh.fasta \
       -d /optimotu_targets/data/sh_matching_data && \
-    rm 5dcbe93a-b50c-4ff5-8898-528160c4e593.zip
+    rm 5dcbe93a-b50c-4ff5-8898-528160c4e593.zip && \
+    find /optimotu_targets -type d ! -perm -0777 -exec chmod a+rwx {} + && \
+    find /optimotu_targets -type f ! -perm -0666 -exec chmod a+rw {} +
 
 # v6 looks for USEARCH at bin/usearch. runprotax and scripts/102_protax_refseqs.R
 # still call protaxFungi/scripts/usearch10.0.240_i86linux32 by name, so the
@@ -84,7 +98,9 @@ RUN wget -O /usr/local/bin/usearch \
     cp /usr/local/bin/usearch protaxFungi/scripts/usearch10.0.240_i86linux32 && \
     sed -i 's|BASEDIR=$(pwd)|BASEDIR="/optimotu_targets"|g' scripts/runprotax && \
     sed -i '1i#!/bin/bash' scripts/runprotax && \
-    chmod +x scripts/runprotax
+    chmod +x scripts/runprotax && \
+    find /optimotu_targets -type d ! -perm -0777 -exec chmod a+rwx {} + && \
+    find /optimotu_targets -type f ! -perm -0666 -exec chmod a+rw {} +
 
 RUN wget --quiet https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -O /tmp/miniconda.sh && \
     bash /tmp/miniconda.sh -b -p /opt/conda && \
@@ -99,9 +115,6 @@ RUN wget --quiet https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* && \
     gzip /optimotu_targets/protaxAnimal/refs.aln && \
-    mv /optimotu_targets/protaxAnimal/refs.aln.gz /optimotu_targets/protaxAnimal/refs.aln
-
-# Containers run as the user PipeCraft measured for the engine (often the
-# host UID, not root), so everything the pipeline writes here must be writable
-# by any UID.
-RUN chmod -R a+rwX /optimotu_targets
+    mv /optimotu_targets/protaxAnimal/refs.aln.gz /optimotu_targets/protaxAnimal/refs.aln && \
+    find /optimotu_targets -type d ! -perm -0777 -exec chmod a+rwx {} + && \
+    find /optimotu_targets -type f ! -perm -0666 -exec chmod a+rw {} +
