@@ -730,7 +730,7 @@ export default {
       const scriptsPath = getServiceScriptsPath();
       const runsDir = this.$store.state.inputDir;
       let binds = [
-        `${slash(getWorkflowConfigPath("pipeline_options.yaml"))}:/scripts/pipeline_options.yaml:ro`,
+        `${slash(getWorkflowConfigPath("pipeline_options.yaml"))}:/workflow_configs/pipeline_options.yaml:ro`,
         `${scriptsPath}:/scripts`,
         `${runsDir}:/optimotu_targets/sequences`,
         `${runsDir}:/optimotu_targets/sequences/01_raw:rw`,
@@ -804,7 +804,7 @@ export default {
         `${workDir}:/Input:rw`,
         `${workDir}:/sequences:rw`,
         `${slash(databaseFile)}:/database/database.fasta:ro`,
-        `${configPath}:/scripts/FunBarONTConfig.json:ro`,
+        `${configPath}:/workflow_configs/FunBarONTConfig.json:ro`,
         `${scriptDir}:/scripts:ro`
       ];
     },
@@ -843,7 +843,7 @@ export default {
       let envVariables = this.createCustomVariableObj(step);
       let Binds = this.getBinds_c(step, this.$store.state.inputDir);
       Binds.unshift(
-        `${slash(getWorkflowConfigPath("NextFlowConfig.json"))}:/scripts/NextFlowConfig.json:ro`
+        `${slash(getWorkflowConfigPath("NextFlowConfig.json"))}:/workflow_configs/NextFlowConfig.json:ro`
       );
       Binds = prepareBindMounts(Binds.map(b => b.replace(/:\/input(:|$)/, ':/Input$1')));
       return {

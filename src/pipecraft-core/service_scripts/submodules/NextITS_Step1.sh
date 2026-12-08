@@ -44,7 +44,7 @@ run_nextflow run /opt/pipelines/NextITS/main.nf \
   -resume \
   --step "Step1" \
   --storagemode "copy" \
-  -params-file /scripts/NextFlowConfig.json \
+  -params-file /workflow_configs/NextFlowConfig.json \
   --input      "$BASEDIR"Input/"$1" \
   --outdir     "$BASEDIR"Input/Step1_Results/"$1" \
   -work-dir    "$BASEDIR"Input/Step1_WorkDirs/"$1" \

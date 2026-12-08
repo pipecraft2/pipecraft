@@ -28,7 +28,7 @@ if [ ! -d "/sequences" ]; then
 fi
 
 # Read configuration from JSON file
-CONFIG_FILE="/scripts/FunBarONTConfig.json"
+CONFIG_FILE="/workflow_configs/FunBarONTConfig.json"
 if [ ! -f "$CONFIG_FILE" ]; then
     echo "ERROR: Configuration file not found: $CONFIG_FILE"
     exit 1
