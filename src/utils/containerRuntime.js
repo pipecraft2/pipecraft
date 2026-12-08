@@ -1294,90 +1294,8 @@ function defaultMachineName(machines) {
   return selected?.Name || "";
 }
 
-async function getPodmanBinary() {
-  const cached = cachedRuntime?.engine === "podman" ? cachedRuntime.binaryPath : null;
-  return cached || findExecutable("podman");
-}
-
-// Win/mac Resource Manager: apply CPU/RAM then restart the machine.
-// On Windows, Podman uses WSL — `podman machine set --cpus/--memory` is not
-// supported there. Resources are global for all WSL2 distros via ~/.wslconfig.
-async function applyPodmanMachineResources({ cpus, memoryMiB }) {
-  const podmanBin = await getPodmanBinary();
-  if (!podmanBin) {
-    throw new Error("Podman CLI is not installed or not available in PATH.");
-  }
-
-  const listRaw = await runCli(podmanBin, ["machine", "list", "--format", "json"], CLI_TIMEOUT_MS);
-  const machineName = defaultMachineName(parseMachineList(listRaw));
-  const nameArgs = machineName ? [machineName] : [];
-
-  try {
-    await runCli(podmanBin, ["machine", "stop", ...nameArgs], MACHINE_TIMEOUT_MS);
-  } catch (error) {
-    const message = String(error?.stderr || error?.message || "");
-    if (!/not running|already stopped/i.test(message)) {
-      throw error;
-    }
-  }
-
-  if (process.platform === "win32") {
-    writeWslResourceConfig({
-      memoryGb: Math.max(1, Math.round(Number(memoryMiB) / 1024)),
-      processors: Math.max(1, Number(cpus) || 1),
-    });
-    // WSL must fully shut down before .wslconfig is picked up.
-    try {
-      await runCli("wsl.exe", ["--shutdown"], CLI_TIMEOUT_MS);
-    } catch (error) {
-      const message = String(error?.stderr || error?.message || "");
-      if (!/no running distributions|there are no distributions/i.test(message)) {
-        throw error;
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 8000));
-  } else {
-    // QEMU-backed machines (typical on some Linux/mac setups) support per-VM limits.
-    await runCli(
-      podmanBin,
-      ["machine", "set", "--cpus", String(cpus), "--memory", String(memoryMiB), ...nameArgs],
-      CLI_TIMEOUT_MS
-    );
-  }
-
-  await runCli(podmanBin, ["machine", "start", ...nameArgs], MACHINE_TIMEOUT_MS);
-  clearRuntimeCache();
-  return {
-    machineName: machineName || "default",
-    appliedVia: process.platform === "win32" ? "wslconfig" : "podman-machine-set",
-  };
-}
-
-function writeWslResourceConfig({ memoryGb, processors }) {
-  const wslConfigPath = path.join(os.homedir(), ".wslconfig");
-  let content = "";
-  if (fs.existsSync(wslConfigPath)) {
-    content = fs.readFileSync(wslConfigPath, "utf8");
-  }
-  if (!/\[wsl2\]/i.test(content)) {
-    content = content.trim().length ? `${content.trim()}\n\n[wsl2]\n` : "[wsl2]\n";
-  }
-  if (/^\s*memory\s*=/im.test(content)) {
-    content = content.replace(/^\s*memory\s*=\s*[^\r\n]+/im, `memory=${memoryGb}GB`);
-  } else {
-    content = content.replace(/\[wsl2\]/i, `[wsl2]\nmemory=${memoryGb}GB`);
-  }
-  if (/^\s*processors\s*=/im.test(content)) {
-    content = content.replace(/^\s*processors\s*=\s*[^\r\n]+/im, `processors=${processors}`);
-  } else {
-    content = content.replace(/\[wsl2\]/i, `[wsl2]\nprocessors=${processors}`);
-  }
-  fs.writeFileSync(wslConfigPath, content, "utf8");
-}
-
 module.exports = {
   PREFERENCES,
-  applyPodmanMachineResources,
   clearRuntimeCache,
   detectEngine,
   detectionIsStale,
@@ -1386,7 +1304,6 @@ module.exports = {
   engineId,
   ensureDockerRuntime,
   ensurePodmanRuntime,
-  dockerDesktopWindowsExe,
   findExecutable,
   getCachedRuntime,
   getDocker,
@@ -1394,8 +1311,10 @@ module.exports = {
   identifyEngineFromVersion,
   parseHostToOptions,
   pingRuntime,
+  defaultMachineName,
+  parseMachineList,
   persistRuntimePreference,
+  runCli,
   readRuntimePreference,
   setCachedRuntime,
-  writeWslResourceConfig,
 };
