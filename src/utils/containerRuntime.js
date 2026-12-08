@@ -170,6 +170,7 @@ function extraBinDirs() {
   if (process.platform === "win32") {
     return [
       path.join(programFiles, "Docker", "Docker", "resources", "bin"),
+      path.join(localAppData, "Programs", "DockerDesktop", "resources", "bin"),
       path.join(programFiles, "RedHat", "Podman"),
       path.join(programFiles, "Podman"),
       path.join(localAppData, "Programs", "Podman"),
@@ -945,9 +946,11 @@ async function ensurePodmanMachineRunning(podmanBin) {
 
 function dockerDesktopWindowsExe() {
   const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
   const candidates = [
     path.join(programFiles, "Docker", "Docker", "Docker Desktop.exe"),
     "C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe",
+    path.join(localAppData, "Programs", "DockerDesktop", "Docker Desktop.exe"),
   ];
   return candidates.find((candidate) => pathLooksUsable(candidate)) || null;
 }
