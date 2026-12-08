@@ -11,6 +11,7 @@ import {
   detectionIsStale,
   detectRuntimes,
   engineDisplayName,
+  engineId,
   ensureDockerRuntime,
   ensurePodmanRuntime,
   getCachedRuntime,
@@ -34,6 +35,8 @@ const { dialog } = require("@electron/remote");
 // Bumped whenever an engine is activated, so a status check that started earlier
 // does not overwrite the newer result when its slow ping finally returns.
 let engineActivationCount = 0;
+// Failed status pings in a row; one miss (a busy engine) does not drop it.
+let missedPings = 0;
 
 // Engine the session should use: explicit choice, saved default, or the only one installed.
 function chosenEngine(state) {
@@ -7376,7 +7379,7 @@ export default new Vuex.Store({
         throw new Error("No container engine is connected. Choose Docker or Podman in Resource Manager.");
       }
       const mode = await ensureContainerUser({ docker: getDocker(runtime), runtime });
-      if (getCachedRuntime() === runtime) {
+      if (engineId(getCachedRuntime()) === engineId(runtime)) {
         commit("setContainerUser", mode);
       }
       if (mode.warning && !quiet) {
@@ -7542,8 +7545,12 @@ export default new Vuex.Store({
           if (!connected || superseded()) {
             return false;
           }
-          setCachedRuntime(connected);
-          commit("setActiveRuntime", connected);
+          missedPings = 0;
+          // Same engine: keep the cached object, so code holding it stays valid.
+          if (engineId(connected) !== engineId(getCachedRuntime())) {
+            setCachedRuntime(connected);
+            commit("setActiveRuntime", connected);
+          }
           commit("updateDockerStatus", "running");
           if (!wasRunning) {
             await dispatch("fetchDockerInfo");
@@ -7574,6 +7581,12 @@ export default new Vuex.Store({
       if (superseded()) {
         return state.dockerStatus;
       }
+      // Keep the engine through one missed ping, and while a workflow runs
+      // (Stop needs it; the run itself notices a dead engine).
+      if (wasRunning && !force && (state.workflowRunCount > 0 || (missedPings += 1) < 2)) {
+        return state.dockerStatus;
+      }
+      missedPings = 0;
       setCachedRuntime(null);
       commit("setActiveRuntime", null);
       commit("updateDockerStatus", "stopped");
