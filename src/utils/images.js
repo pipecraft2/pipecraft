@@ -11,16 +11,12 @@ const OPTIMOTU_IMAGE = IMAGES.optimotu;
 // PipeCraft images are amd64-only; arm64 hosts (Apple Silicon) run them emulated.
 const AMD64 = "linux/amd64";
 
-// Full reference ("pipecraft/x" -> "docker.io/pipecraft/x:latest"). Podman
+// Full reference ("pipecraft/x:1" -> "docker.io/pipecraft/x:1"). Podman
 // needs it: short names depend on registries.conf and fail without a TTY.
 function qualify(ref) {
-  let name = String(ref);
-  const first = name.split("/")[0];
-  if (!name.includes("/") || !(first.includes(".") || first.includes(":") || first === "localhost")) {
-    name = `docker.io/${name.includes("/") ? name : `library/${name}`}`;
-  }
-  const last = name.split("/").pop();
-  return last.includes(":") || last.includes("@") ? name : `${name}:latest`;
+  const name = String(ref);
+  if (!name.includes("/")) return `docker.io/library/${name}`;
+  return /[.:]/.test(name.split("/")[0]) ? name : `docker.io/${name}`;
 }
 
 /**

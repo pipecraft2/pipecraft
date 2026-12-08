@@ -306,38 +306,16 @@ function parseHostToOptions(dockerHost) {
   throw new Error(`Unsupported container endpoint: ${dockerHost}`);
 }
 
-// Remote engine, read like docker-modem does: ssh:// (Docker only: it runs
-// `docker system dial-stdio` on the host), TLS when https/2376/DOCKER_TLS_VERIFY,
-// with ca/cert/key.pem from DOCKER_CERT_PATH.
+// Remote engine (tcp/http/https, or ssh for Docker: docker-modem runs
+// `docker system dial-stdio` on the host).
 function remoteOptions(dockerHost) {
-  const endpoint = new URL(dockerHost);
-  if (endpoint.protocol === "ssh:") {
-    return {
-      protocol: "ssh",
-      host: endpoint.hostname,
-      port: Number(endpoint.port || 22),
-      ...(endpoint.username ? { username: decodeURIComponent(endpoint.username) } : {}),
-      sshOptions: { agent: process.env.SSH_AUTH_SOCK },
-    };
+  const { protocol, hostname: host, port, username } = new URL(dockerHost);
+  if (protocol === "ssh:") {
+    const sshOptions = { agent: process.env.SSH_AUTH_SOCK };
+    return { protocol: "ssh", host, port: Number(port || 22), username: username || undefined, sshOptions };
   }
-  const tls =
-    endpoint.protocol === "https:" || endpoint.port === "2376" || process.env.DOCKER_TLS_VERIFY === "1";
-  const options = { protocol: tls ? "https" : "http", host: endpoint.hostname, port: Number(endpoint.port || (tls ? 2376 : 2375)) };
-  const certDir = process.env.DOCKER_CERT_PATH;
-  for (const key of tls && certDir ? ["ca", "cert", "key"] : []) {
-    const file = path.join(certDir, `${key}.pem`);
-    if (fs.existsSync(file)) options[key] = fs.readFileSync(file);
-  }
-  return options;
-}
-
-function canWrite(candidate) {
-  try {
-    fs.accessSync(candidate, fs.constants.W_OK);
-    return true;
-  } catch {
-    return false;
-  }
+  const https = protocol === "https:";
+  return { protocol: https ? "https" : "http", host, port: Number(port || (https ? 2376 : 2375)) };
 }
 
 function pathLooksUsable(candidate) {
@@ -538,12 +516,8 @@ function podmanSocketCandidates(preferredSocketPath) {
     candidates.push(rootlessSocket);
   }
 
-  // Rootful socket: as root, or when this user may use it (e.g. a podman group).
-  for (const rootful of [defaultRootfulPodmanSocket(), "/var/run/podman/podman.sock"]) {
-    if (isRootUser() || canWrite(rootful)) {
-      candidates.push(rootful);
-    }
-  }
+  // Rootful socket after the rootless one (usable as root or via group rights).
+  candidates.push(defaultRootfulPodmanSocket());
 
   candidates.push(path.join(home, ".local", "share", "containers", "podman", "machine", "podman.sock"));
   candidates.push(path.join(home, ".config", "containers", "podman", "machine", "podman.sock"));
