@@ -13,7 +13,6 @@
  *
  * One timeout covers the whole probe. Probe containers carry a label and are
  * swept by it at the end, so even a create call that resolves late is removed.
- * Plain CommonJS without Electron/Vue imports, so it runs under node:test.
  */
 const fs = require("fs");
 const os = require("os");
@@ -29,16 +28,11 @@ const cache = new Map(); // engineId -> mode (only clean results)
 const inflight = new Map(); // same key -> running probe, shared by concurrent callers
 let probeCounter = 0;
 
-function clearContainerUserCache() {
-  cache.clear();
-  inflight.clear();
-}
-
 const unmeasured = (reason, extra = {}) => ({ user: ROOT_USER, usernsHost: false, mode: reason, ...extra });
 
 /** Win/mac hosts (engine in a VM) and remote engines cannot be measured. */
-function skipProbeReason({ platform = process.platform, runtime } = {}) {
-  if (platform === "win32" || platform === "darwin") return "non-linux-host";
+function skipProbeReason(runtime) {
+  if (process.platform === "win32" || process.platform === "darwin") return "non-linux-host";
   const o = runtime?.options || {};
   return o.host && !o.socketPath ? "remote-engine" : "";
 }
@@ -117,16 +111,12 @@ async function runAttempt({ docker, attempt, dir, uid, prepareBinds, label, stat
  * Measure the container user for one engine. Never throws.
  * Returns `{ user, usernsHost, mode, history? , warning? }` or `{ blocked: true, error }`.
  */
-async function probeContainerUser({
-  docker,
-  runtime,
-  platform = process.platform,
-  ids = { uid: require("./hostInfo").uid, gid: require("./hostInfo").gid },
-  prepareBinds = (binds) => require("./containerLaunch").prepareBindMounts(binds),
-  baseDir = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "pipecraft"),
-  timeoutMs = PROBE_TIMEOUT_MS,
-} = {}) {
-  const skip = skipProbeReason({ platform, runtime });
+async function probeContainerUser({ docker, runtime }) {
+  const ids = { uid: require("./hostInfo").uid, gid: require("./hostInfo").gid };
+  const prepareBinds = (binds) => require("./containerLaunch").prepareBindMounts(binds);
+  const baseDir = path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "pipecraft");
+  const timeoutMs = PROBE_TIMEOUT_MS;
+  const skip = skipProbeReason(runtime);
   if (skip || ids.uid == null) return unmeasured(skip || "no-host-uid");
 
   const label = `${process.pid}-${Date.now()}-${(probeCounter += 1)}`;
@@ -176,11 +166,11 @@ async function probeContainerUser({
 }
 
 /** Cached probe for the active engine. Blocked and offline results are not cached. */
-async function ensureContainerUser({ docker, runtime, probe = probeContainerUser, ...rest }) {
+async function ensureContainerUser({ docker, runtime }) {
   const key = require("./containerRuntime").engineId(runtime);
   if (cache.has(key)) return cache.get(key);
   if (!inflight.has(key)) {
-    inflight.set(key, probe({ docker, runtime, ...rest }).finally(() => inflight.delete(key)));
+    inflight.set(key, probeContainerUser({ docker, runtime }).finally(() => inflight.delete(key)));
   }
   const mode = await inflight.get(key);
   console.log(`Container user for ${key}: ${mode.blocked ? "BLOCKED" : mode.user} (${mode.mode})`);
@@ -205,13 +195,7 @@ function createUserLock(resolve) {
 }
 
 module.exports = {
-  PROBE_IMAGE,
-  ROOT_USER,
   applyUserMode,
-  clearContainerUserCache,
   createUserLock,
   ensureContainerUser,
-  probeAttempts,
-  probeContainerUser,
-  skipProbeReason,
 };

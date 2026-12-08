@@ -45,14 +45,8 @@ import { getServiceScriptsPath, getWorkflowConfigPath, applyNextItsChimeraParams
 import { bind, buildFileBinds, containerPathsByInput } from "../utils/fileMounts";
 import { prepareDbCacheBind } from "../utils/dbCache";
 import { createUserLock } from "../utils/containerUser";
-import { classifyRunEnd } from "../utils/containerLaunch";
+import { classifyRunEnd, stoppedError } from "../utils/containerLaunch";
 import { IMAGES } from "../utils/images";
-
-function stoppedError() {
-  const error = new Error("Workflow stopped");
-  error.stopped = true;
-  return error;
-}
 
 export default {
   name: "Run",
@@ -416,9 +410,6 @@ export default {
           serviceName: "Step_1",
           errorFromLogs: true,
           sanitizeChunk: (chunk) => this.sanitizeNextITSLog(chunk),
-          beforeStart: async () => {
-            await this.$store.dispatch("clearContainerConflicts", "Step_2");
-          },
           buildSpec: () => {
             const step = cloneDeep(this.$store.state.NextITS[0]);
             step.scriptName = "NextITS_Pipeline.sh";

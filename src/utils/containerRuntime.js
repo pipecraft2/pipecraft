@@ -119,7 +119,7 @@ async function pingRuntime(candidate, timeout = 5000) {
     return null;
   }
   const docker = getDocker(candidate, { timeout });
-  const [version, info] = await Promise.all([docker.version(), docker.info()]);
+  const [version, info] = await Promise.all([docker.version(), docker.info().catch(() => null)]);
   const engine = identifyEngineFromVersion(version) || candidate.engine;
   const securityOptions = Array.isArray(info?.SecurityOptions) ? info.SecurityOptions : [];
   return {
@@ -1160,10 +1160,6 @@ function setCachedRuntime(runtime) {
   }
 }
 
-function clearRuntimeCache() {
-  cachedRuntime = null;
-}
-
 function getCachedRuntime() {
   return cachedRuntime;
 }
@@ -1272,8 +1268,6 @@ function defaultMachineName(machines) {
 }
 
 module.exports = {
-  PREFERENCES,
-  clearRuntimeCache,
   detectEngine,
   detectionIsStale,
   detectRuntimes,
@@ -1285,8 +1279,6 @@ module.exports = {
   getCachedRuntime,
   getDocker,
   getKnownRuntime,
-  identifyEngineFromVersion,
-  parseHostToOptions,
   pingRuntime,
   defaultMachineName,
   parseMachineList,

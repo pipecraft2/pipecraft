@@ -1,4 +1,4 @@
-// Image tags referenced from code (store steps keep their own imageName).
+// Image tags referenced from code.
 // Bump together with image_mapping.json when a new image is published.
 const IMAGES = {
   optimotu: "pipecraft/optimotu:5.1.1",
@@ -7,7 +7,6 @@ const IMAGES = {
   fastqc: "staphb/fastqc:0.11.9",
   multiqc: "ewels/multiqc:1.10",
 };
-const OPTIMOTU_IMAGE = IMAGES.optimotu;
 // PipeCraft images are amd64-only; arm64 hosts (Apple Silicon) run them emulated.
 const AMD64 = "linux/amd64";
 
@@ -51,4 +50,4 @@ async function ensureImage(docker, ref, { platform = null, onProgress = null } =
   return true;
 }
 
-module.exports = { AMD64, IMAGES, OPTIMOTU_IMAGE, ensureImage, qualify };
+module.exports = { AMD64, IMAGES, ensureImage, qualify };

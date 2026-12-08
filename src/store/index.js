@@ -21,8 +21,8 @@ import {
 } from "../utils/containerRuntime";
 import { getWorkflowConfigPath } from "../utils/scriptsPath";
 import { ensureContainerUser } from "../utils/containerUser";
-import { APP_LABEL, collectStreams, launchContainer, sweepByLabel } from "../utils/containerLaunch";
-import { AMD64, OPTIMOTU_IMAGE, ensureImage } from "../utils/images";
+import { APP_LABEL, collectStreams, launchContainer, stoppedError, sweepByLabel } from "../utils/containerLaunch";
+import { AMD64, IMAGES, ensureImage } from "../utils/images";
 import hostInfo from "../utils/hostInfo";
 var _ = require("lodash");
 const Swal = require("sweetalert2");
@@ -97,9 +97,6 @@ export default new Vuex.Store({
       needInstallWarning: false,
       socketPath: "",
       rootless: false,
-      // Measured container user for the active engine, e.g. "1000:1000" or
-      // "0:0" (see utils/containerUser.js). Informational; runs lock their own.
-      containerUser: "",
       available: {
         docker: false,
         podman: false,
@@ -4484,7 +4481,7 @@ export default new Vuex.Store({
       {
         tooltip: "Specify target taxa and sequence orientation",
         scriptName:"xxx.sh",
-        imageName: OPTIMOTU_IMAGE,
+        imageName: IMAGES.optimotu,
         serviceName: "target taxa and sequence orientation",
         manualLink: "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#target-taxa-and-sequence-orientation",
         disabled: "never",
@@ -4557,7 +4554,7 @@ export default new Vuex.Store({
                     in the positive control samples, and their presence in other samples is indicative of cross-contamination. 
                     In practice both types are treated the same by the pipeline, they are just reported separately.`,
         scriptName:"xxx.sh",
-        imageName: OPTIMOTU_IMAGE,
+        imageName: IMAGES.optimotu,
         serviceName: "control sequences",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#control-sequences",
@@ -4587,7 +4584,7 @@ export default new Vuex.Store({
       {
         tooltip: "remove primers sequences and trim the reads; discards all reads that contain N's (ambiguous bases) for following dada2 denoising",
         scriptName: "xxx.sh",
-        imageName: OPTIMOTU_IMAGE,
+        imageName: IMAGES.optimotu,
         serviceName: "cut primers and trim reads",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#cut-primers-and-trim-reads",
@@ -4685,7 +4682,7 @@ export default new Vuex.Store({
       {
         tooltip: "quality filtering with DADA2 'filterAndTrim' function",
         scriptName: "xxx.sh",
-        imageName: OPTIMOTU_IMAGE,
+        imageName: IMAGES.optimotu,
         serviceName: "quality filtering",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#id12",
@@ -4718,7 +4715,7 @@ export default new Vuex.Store({
         tooltip: `NON-COSTUMIZABLE SETTINGS here! DADA2 denoising with learnErrors(), dada() and mergePairs() functions with default DADA2 parameters. 
                   Sequences with binned quality scores, as produced by newer Illumina sequencers, are automatically detected, and the error model is adjusted accordingly.`,
         scriptName: "xxx.sh",
-        imageName: OPTIMOTU_IMAGE,
+        imageName: IMAGES.optimotu,
         serviceName: "denoising and merging paired-end reads",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#denoising-and-merging-paired-end-reads",
@@ -4731,7 +4728,7 @@ export default new Vuex.Store({
       {
         tooltip: `NON-COSTUMIZABLE SETTINGS here! Chimera filtering with DADA2 'removeBimeraDenovo()' function and vsearch 'uchime_ref' function`,
         scriptName: "xxx.sh",
-        imageName: OPTIMOTU_IMAGE,
+        imageName: IMAGES.optimotu,
         serviceName: "chimera filtering",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#id13",
@@ -4744,7 +4741,7 @@ export default new Vuex.Store({
       {
         tooltip: "Filter tag-jumps with UNCROSS2",
         scriptName: "xxx.sh",
-        imageName: OPTIMOTU_IMAGE,
+        imageName: IMAGES.optimotu,
         serviceName: "filter tag-jumps",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#filter-tag-jumps",
@@ -4780,7 +4777,7 @@ export default new Vuex.Store({
       {
         tooltip: "Statistical sequence models are used for 1) aligning ASVs prior to use of protax and/or NUMT detection; 2) filtering ASVs to remove spurious sequences",
         scriptName: "xxx.sh",
-        imageName: OPTIMOTU_IMAGE,
+        imageName: IMAGES.optimotu,
         serviceName: "Amplicon model setting",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#amplicon-model-setting",
@@ -4893,7 +4890,7 @@ export default new Vuex.Store({
       {
         tooltip: "Settings for Protax classification",
         scriptName: "xxx.sh",
-        imageName: OPTIMOTU_IMAGE,
+        imageName: IMAGES.optimotu,
         serviceName: "Protax classification",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#protax-classification",
@@ -4939,7 +4936,7 @@ export default new Vuex.Store({
       {
         tooltip: "Clustering",
         scriptName: "xxx.sh",
-        imageName: OPTIMOTU_IMAGE,
+        imageName: IMAGES.optimotu,
         serviceName: "Clustering",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#id14",
@@ -4966,7 +4963,7 @@ export default new Vuex.Store({
         tooltip:
           "Settings for STEP_1 (sequence filtering processes per sequencing run) in NextITS pipeline",
         scriptName: "",
-        imageName: "pipecraft/nextits:1.1.0-pc1.2.0",
+        imageName: IMAGES.nextits,
         serviceName: "Step_1",
         manualLink: "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#nextits",
         disabled: "never",
@@ -5131,7 +5128,7 @@ export default new Vuex.Store({
       {
         tooltip: "Settings for STEP_2 (clustering) in NextITS pipeline",
         scriptName: "",
-        imageName: "pipecraft/nextits:1.1.0-pc1.2.0",
+        imageName: IMAGES.nextits,
         serviceName: "Step_2",
         manualLink: "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#nextits",
         disabled: "never",
@@ -5314,7 +5311,7 @@ export default new Vuex.Store({
       {
         tooltip: "General pipeline configuration options",
         scriptName: "FunBarONT_Pipeline.sh",
-        imageName: "pipecraft/funbaront:1-pc1.2.0",
+        imageName: IMAGES.funbaront,
         serviceName: "pipeline options",
         manualLink: "https://github.com/mdziurzynski/ont_fungal_barcoding_pipeline",
         disabled: "never",
@@ -5421,7 +5418,7 @@ export default new Vuex.Store({
       {
         tooltip: "VSEARCH clustering parameters",
         scriptName: "FunBarONT_Pipeline.sh",
-        imageName: "pipecraft/funbaront:1-pc1.2.0",
+        imageName: IMAGES.funbaront,
         serviceName: "VSEARCH clustering",
         manualLink: "https://github.com/torognes/vsearch",
         disabled: "never",
@@ -5453,7 +5450,7 @@ export default new Vuex.Store({
       {
         tooltip: "Taxonomy assignment using BLAST against reference database. BLAST database will be automatically created from the provided reference file.",
         scriptName: "FunBarONT_Pipeline.sh",
-        imageName: "pipecraft/funbaront:1-pc1.2.0",
+        imageName: IMAGES.funbaront,
         serviceName: "taxonomy assignment",
         manualLink: "https://blast.ncbi.nlm.nih.gov/Blast.cgi",
         disabled: "never",
@@ -6765,9 +6762,6 @@ export default new Vuex.Store({
         podman: Boolean(available?.podman?.detected),
       };
     },
-    setContainerUser(state, mode) {
-      state.containerRuntime.containerUser = mode && !mode.blocked ? mode.user : "";
-    },
     setRuntimeRunning(state, running) {
       state.containerRuntime.running = {
         docker: Boolean(running?.docker),
@@ -7070,13 +7064,17 @@ export default new Vuex.Store({
     // One container of a run (Run.vue and the QC view): image, name conflicts,
     // the run's locked user, then the shared launch path. Removes it on exit.
     async runContainer({ state, getters, dispatch }, { userLock, log, sanitizeChunk, env = [], ...spec }) {
+      // Stop pressed before this step started (e.g. between steps): do not pull or create anything.
+      if (state.stopRequested) {
+        throw stoppedError();
+      }
       await dispatch("imageCheck", spec.imageName);
       await dispatch("clearContainerConflicts", spec.containerName);
       const userMode = await userLock.get();
       // Stop pressed while the image was pulling or the probe ran: there is
       // no container yet, so do not create one.
       if (state.stopRequested) {
-        throw Object.assign(new Error("Workflow stopped"), { stopped: true });
+        throw stoppedError();
       }
       const { NCPU, MemTotal } = getters.containerResources;
       return launchContainer(
@@ -7295,15 +7293,12 @@ export default new Vuex.Store({
     },
     // Which user containers run as on the active engine (measured once per
     // engine, see utils/containerUser.js). `quiet` skips the offline warning.
-    async resolveContainerUser({ commit }, { quiet = false } = {}) {
+    async resolveContainerUser(_, { quiet = false } = {}) {
       const runtime = getCachedRuntime();
       if (!runtime?.options) {
         throw new Error("No container engine is connected. Choose Docker or Podman in Resource Manager.");
       }
       const mode = await ensureContainerUser({ docker: getDocker(runtime), runtime });
-      if (engineId(getCachedRuntime()) === engineId(runtime)) {
-        commit("setContainerUser", mode);
-      }
       if (mode.warning && !quiet) {
         Swal.fire({ toast: true, position: "top-end", icon: "warning", title: mode.warning, showConfirmButton: false, timer: 8000, theme: "dark" });
       }

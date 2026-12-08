@@ -19,6 +19,11 @@ const STOP_TIMEOUT_SECONDS = 10;
 const APP_LABEL = "pipecraft.app";
 const initUnsupportedEngines = new Set();
 
+/** Error for a user-requested Stop, recognised by `error.stopped`. */
+function stoppedError() {
+  return Object.assign(new Error("Workflow stopped"), { stopped: true });
+}
+
 const errorText = (err) => String(err?.json?.message || err?.message || err || "");
 const statusOf = (err) => err?.statusCode || Number(/HTTP code (\d{3})/.exec(errorText(err))?.[1]) || null;
 // remove(): 404 = gone; a 409 "is running" is not benign (needs force), only "already in progress" is.
@@ -283,7 +288,7 @@ async function createAttachStart(docker, createConfig, handleStreams, shouldAbor
     const abortIfRequested = async (stopFirst) => {
       if (!shouldAbort?.()) return;
       if (stopFirst) await stopAndRemoveContainer(container, 0);
-      throw Object.assign(new Error("Workflow stopped"), { stopped: true });
+      throw stoppedError();
     };
     await abortIfRequested(false);
     const attachStream = await container.attach({ stream: true, stdout: true, stderr: true });
@@ -332,27 +337,17 @@ async function launchContainer(docker, spec, { userMode, handleStreams = collect
     }
     container = started.container;
     const data = await container.wait();
-    started.endStreams();
-
-    let output = { stdout: "", stderr: "" };
-    try {
-      // Give the log streams 2 s to drain after the container exits.
-      let timer;
-      output = await Promise.race([
-        started.logPromise,
-        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), 2000); }),
-      ]).finally(() => clearTimeout(timer));
-    } catch (err) {
-      console.debug("log drain timeout or error:", err && err.message);
-    }
+    let timer;
+    const drained = await Promise.race([
+      started.logPromise,
+      new Promise((resolve) => { timer = setTimeout(resolve, 2000); }),
+    ]).finally(() => clearTimeout(timer));
+    started.endStreams(); // close the log streams if the attach stream has not ended yet
+    const output = drained || (await started.logPromise);
     return { StatusCode: data.StatusCode, stdout: output.stdout || "", stderr: output.stderr || "" };
   } finally {
     await stopAndRemoveContainer(container);
   }
-}
-
-function resetInitSupportForTests() {
-  initUnsupportedEngines.clear();
 }
 
 module.exports = {
@@ -363,7 +358,7 @@ module.exports = {
   errorText,
   launchContainer,
   prepareBindMounts,
-  resetInitSupportForTests,
   stopAndRemoveContainer,
+  stoppedError,
   sweepByLabel,
 };

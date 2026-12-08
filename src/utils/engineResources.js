@@ -1,8 +1,8 @@
 /**
  * Apply CPU/RAM to the VM an engine runs in (Windows/macOS; on Linux the
  * limits are set on each container and nothing needs restarting):
- *   Docker Desktop, macOS:   settings-store.json, then quit and restart Docker
- *   Docker Desktop, Windows: ~/.wslconfig, then stop Docker and shut down WSL
+ *   Docker Desktop, macOS:   quit Docker, then settings-store.json
+ *   Docker Desktop, Windows: stop Docker and shut down WSL, then ~/.wslconfig
  *   Podman machine:          `podman machine set`, or ~/.wslconfig on Windows
  * The engine is left stopped (Docker) or started (Podman); the caller then
  * activates it again, which starts Docker and waits until it answers.
@@ -135,7 +135,7 @@ async function stopDockerDesktop() {
     ],
     60000
   ).catch(ignore);
-  await runCli("wsl.exe", ["--shutdown"], 60000);
+  await runCli("wsl.exe", ["--shutdown"], 60000).catch(ignore);
   await sleep(8000); // WSL must be fully stopped before it reads .wslconfig again
 }
 
@@ -145,14 +145,16 @@ async function applyEngineResources({ engine, cpus, memoryMiB, dockerSettingsPat
     const machine = await applyPodmanMachineResources({ cpus, memoryMiB });
     return `Podman machine ${machine}${process.platform === "win32" ? " (via ~/.wslconfig)" : ""}`;
   }
-  if (process.platform === "darwin") {
-    writeDockerDesktopSettings(dockerSettingsPath, { cpus, memoryMiB });
-  } else if (process.platform === "win32") {
-    writeWslResourceConfig({ memoryGb: Math.max(1, Math.round(memoryMiB / 1024)), processors: Math.max(1, cpus) });
-  } else {
+  if (process.platform !== "darwin" && process.platform !== "win32") {
     throw new Error("Engine resources are applied on Windows and macOS only.");
   }
   await stopDockerDesktop();
+  // Written after the quit: Docker Desktop can save its own settings on exit.
+  if (process.platform === "darwin") {
+    writeDockerDesktopSettings(dockerSettingsPath, { cpus, memoryMiB });
+  } else {
+    writeWslResourceConfig({ memoryGb: Math.max(1, Math.round(memoryMiB / 1024)), processors: Math.max(1, cpus) });
+  }
   return "Docker Desktop";
 }
 
