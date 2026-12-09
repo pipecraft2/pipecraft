@@ -1,4 +1,10 @@
-require('dotenv').config();
+// Local builds can keep APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD in a .env file.
+// CI uses secrets instead, so a missing .env is normal.
+try {
+  process.loadEnvFile();
+} catch (err) {
+  if (err.code !== 'ENOENT') throw err;
+}
 
 exports.default = async function notarizing(context) {
   const { electronPlatformName, appOutDir } = context;
