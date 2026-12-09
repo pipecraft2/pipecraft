@@ -172,13 +172,21 @@ const RENDERER_DIR = path.join(__dirname, "..", "renderer");
 /** Serves bundle/renderer over app://./ (replaces vue-cli createProtocol). */
 function registerAppProtocol() {
   protocol.handle("app", (request) => {
-    const { pathname } = new URL(request.url);
-    const rel = decodeURIComponent(pathname).replace(/^\/+/, "") || "index.html";
+    let rel;
+    try {
+      rel = decodeURIComponent(new URL(request.url).pathname).replace(/^\/+/, "") || "index.html";
+    } catch {
+      return new Response("Bad request", { status: 400 });
+    }
     const target = path.normalize(path.join(RENDERER_DIR, rel));
-    if (!target.startsWith(RENDERER_DIR)) {
+    // Keep requests inside bundle/renderer. The separator stops a sibling such
+    // as "renderer2" from passing a plain startsWith check.
+    if (target !== RENDERER_DIR && !target.startsWith(RENDERER_DIR + path.sep)) {
       return new Response("Forbidden", { status: 403 });
     }
-    return net.fetch(pathToFileURL(target).toString());
+    return net
+      .fetch(pathToFileURL(target).toString())
+      .catch(() => new Response("Not found", { status: 404 }));
   });
 }
 
