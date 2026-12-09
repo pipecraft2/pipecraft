@@ -108,6 +108,12 @@ module.exports = {
     // node-pty ships N-API prebuilds for every platform; never package a
     // locally compiled build/ (it would be the wrong OS when cross-building).
     "!**/node_modules/@homebridge/node-pty-prebuilt-multiarch/build/**",
+    // cpu-features (optional dependency of ssh2) is compiled on the build machine
+    // for that machine's architecture only, so the x64 and arm64 halves of the
+    // macOS universal build contain the same host-arch binary and
+    // @electron/universal refuses to merge them. ssh2 loads it in a try/catch and
+    // works without it (pure JS / Node crypto fallback).
+    "!**/node_modules/cpu-features/**",
   ],
   // No native rebuild: all native deps are N-API prebuilds (node-pty) or
   // optional (ssh2/cpu-features). This also allows building Windows on Linux.
@@ -115,7 +121,6 @@ module.exports = {
   // Native addons must live outside app.asar to be loadable.
   asarUnpack: [
     "**/node_modules/@homebridge/node-pty-prebuilt-multiarch/**",
-    "**/node_modules/cpu-features/**",
     "**/node_modules/ssh2/lib/protocol/crypto/build/**",
   ],
   directories: { output: "electron-out", buildResources: "build" },
