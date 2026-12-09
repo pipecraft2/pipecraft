@@ -1,5 +1,4 @@
 require('dotenv').config();
-const { notarize } = require('@electron/notarize');
 
 exports.default = async function notarizing(context) {
   const { electronPlatformName, appOutDir } = context;
@@ -12,6 +11,10 @@ exports.default = async function notarizing(context) {
     throw new Error('APPLE_ID and APPLE_APP_SPECIFIC_PASSWORD must be set in .env file');
   }
 
+  // @electron/notarize 3 is ESM-only; a dynamic import() works in this CommonJS
+  // hook on every supported Node version.
+  const { notarize } = await import('@electron/notarize');
+
   const appName = context.packager.appInfo.productFilename;
 
   console.log('Notarizing application...');
@@ -19,7 +22,6 @@ exports.default = async function notarizing(context) {
   
   try {
     await notarize({
-      appBundleId: 'com.pipecraft.app',
       appPath: `${appOutDir}/${appName}.app`,
       appleId: process.env.APPLE_ID,
       appleIdPassword: process.env.APPLE_APP_SPECIFIC_PASSWORD,
