@@ -55,6 +55,12 @@ module.exports = {
   // Remove chrome-sandbox + wrap binary so CLI AppImage starts on Ubuntu 24.04+
   afterPack: "build/afterPack.js",
   mac: {
+    // Universal build: files that are byte-identical in the x64 and arm64 apps
+    // (single-arch Mach-O files, because native modules are not rebuilt per arch)
+    // must be listed here, or @electron/universal refuses to merge them.
+    // node-pty ships prebuilt pty.node and spawn-helper for darwin-x64 and
+    // darwin-arm64. The x64 copies are matched; arm64 ones are taken from the arm64 app.
+    x64ArchFiles: "**/node_modules/@homebridge/node-pty-prebuilt-multiarch/prebuilds/darwin-*/**",
     target: [
       {
         target: "dmg",
