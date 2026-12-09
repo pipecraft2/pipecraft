@@ -1,21 +1,22 @@
 "use strict";
 
-const isDevelopment = process.env.NODE_ENV !== "production";
-const log = require("electron-log");
-const path = require("path");
-import { app, protocol, BrowserWindow, dialog, ipcMain, session } from "electron";
-import { createProtocol } from "vue-cli-plugin-electron-builder/lib";
-import * as remoteMain from "@electron/remote/main";
+import path from "node:path";
+import fs from "node:fs";
+import os from "node:os";
+import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+import { app, protocol, BrowserWindow, dialog, ipcMain, net, session, shell } from "electron";
+import log from "electron-log/main";
 import { autoUpdater } from "electron-updater";
-remoteMain.initialize();
-autoUpdater.logger = require("electron-log");
-autoUpdater.logger.transports.file.level = "info";
+import { syncServiceScripts } from "./utils/scriptsPath";
+import { registerIpcHandlers } from "./main/ipc";
+
+const isDevelopment = !app.isPackaged;
+log.initialize();
+autoUpdater.logger = log;
+log.transports.file.level = "info";
 autoUpdater.autoDownload = false;
 var win;
-const fs = require("fs");
-const os = require("os");
-const { execFileSync } = require("child_process");
-const { syncServiceScripts } = require("./utils/scriptsPath");
 
 // AppImage chrome-sandbox cannot be root+setuid on a FUSE mount, and Ubuntu
 // 24.04+ often blocks the unprivileged userns fallback. Disable Chromium's
@@ -156,9 +157,30 @@ autoUpdater.on("update-downloaded", (info) => {
 });
 
 // Scheme must be registered before the app is ready
+// Scheme must be registered before the app is ready. Keeping app:// (instead
+// of file://) keeps the renderer origin, so existing localStorage (engine
+// default, skipped update version, saved UI state) survives the upgrade.
 protocol.registerSchemesAsPrivileged([
-  { scheme: "app", privileges: { secure: true, standard: true } },
+  {
+    scheme: "app",
+    privileges: { secure: true, standard: true, supportFetchAPI: true, corsEnabled: true },
+  },
 ]);
+
+const RENDERER_DIR = path.join(__dirname, "..", "renderer");
+
+/** Serves bundle/renderer over app://./ (replaces vue-cli createProtocol). */
+function registerAppProtocol() {
+  protocol.handle("app", (request) => {
+    const { pathname } = new URL(request.url);
+    const rel = decodeURIComponent(pathname).replace(/^\/+/, "") || "index.html";
+    const target = path.normalize(path.join(RENDERER_DIR, rel));
+    if (!target.startsWith(RENDERER_DIR)) {
+      return new Response("Forbidden", { status: 403 });
+    }
+    return net.fetch(pathToFileURL(target).toString());
+  });
+}
 
 async function createWindow() {
   // Create the browser window.
@@ -169,13 +191,14 @@ async function createWindow() {
     minHeight: 700,
     icon: `${process.resourcesPath}/src/pipecraft-core/icon32x32.png`,
     webPreferences: {
-      // Use pluginOptions.nodeIntegration, leave this alone
-      // See nklayman.github.io/vue-cli-plugin-electron-builder/guide/security.html#node-integration for more info
-      nodeIntegration: process.env.ELECTRON_NODE_INTEGRATION,
-      contextIsolation: !process.env.ELECTRON_NODE_INTEGRATION,
+      preload: path.join(__dirname, "..", "preload", "index.js"),
+      // Transitional: the renderer still uses fs/child_process/dockerode.
+      // Electron 20+ sandboxes renderers by default; Node access needs sandbox off.
+      nodeIntegration: true,
+      contextIsolation: false,
+      sandbox: false,
     },
   });
-  remoteMain.enable(win.webContents);
   win.removeMenu();
     // Add keyboard shortcut for DevTools
   win.webContents.on('before-input-event', (event, input) => {
@@ -184,18 +207,23 @@ async function createWindow() {
       win.webContents.toggleDevTools();
     }
   })
-  win.webContents.on("new-window", function (e, url) {
-    e.preventDefault();
-    require("electron").shell.openExternal(url);
+  // "new-window" was removed in Electron 22.
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^(https?|mailto):/i.test(url)) shell.openExternal(url);
+    return { action: "deny" };
+  });
+  // Never navigate the app window away from the app itself.
+  win.webContents.on("will-navigate", (event, url) => {
+    const devUrl = process.env.VITE_DEV_SERVER_URL;
+    if ((devUrl && url.startsWith(devUrl)) || url.startsWith("app://")) return;
+    event.preventDefault();
+    if (/^(https?|mailto):/i.test(url)) shell.openExternal(url);
   });
 
-  if (process.env.WEBPACK_DEV_SERVER_URL) {
-    // Load the url of the dev server if in development mode
-    await win.loadURL(process.env.WEBPACK_DEV_SERVER_URL);
+  if (process.env.VITE_DEV_SERVER_URL) {
+    await win.loadURL(process.env.VITE_DEV_SERVER_URL);
     if (!process.env.IS_TEST) win.webContents.openDevTools();
   } else {
-    createProtocol("app");
-    // Load the index.html when not in development
     win.loadURL("app://./index.html");
   }
 }
@@ -220,7 +248,10 @@ app.on("activate", () => {
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
-app.on("ready", () => {
+registerIpcHandlers();
+
+app.whenReady().then(() => {
+  registerAppProtocol();
   try {
     syncServiceScripts(app.getVersion());
   } catch (error) {
@@ -232,13 +263,13 @@ app.on("ready", () => {
   }
   createWindow();
   // DevTools Vue extension is only present in local/dev layouts, not AppImage.
-  const devtoolsPath = path.join(__dirname, "..", "devtools5");
+  const devtoolsPath = path.join(app.getAppPath(), "devtools5");
   if (isDevelopment && fs.existsSync(devtoolsPath)) {
-    session.defaultSession.loadExtension(devtoolsPath).catch((err) => {
+    session.defaultSession.extensions.loadExtension(devtoolsPath).catch((err) => {
       log.warn("Failed to load DevTools extension:", err);
     });
   }
-  if (process.env.APPIMAGE && !process.env.WEBPACK_DEV_SERVER_URL) {
+  if (process.env.APPIMAGE && !process.env.VITE_DEV_SERVER_URL) {
     try {
       installAppImageDesktopIntegration();
     } catch (err) {
