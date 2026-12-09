@@ -55,6 +55,10 @@ module.exports = {
   // Remove chrome-sandbox + wrap binary so CLI AppImage starts on Ubuntu 24.04+
   afterPack: "build/afterPack.js",
   mac: {
+    // Electron 38+ no longer runs on macOS 11 or older, and Electron 45 needs
+    // macOS 13 (Ventura). Without this, macOS 10.x-12 users who auto-update
+    // would get an app that silently fails to start; now the OS refuses cleanly.
+    minimumSystemVersion: "13.0",
     // Universal build: files that are byte-identical in the x64 and arm64 apps
     // (single-arch Mach-O files, because native modules are not rebuilt per arch)
     // must be listed here, or @electron/universal refuses to merge them.
