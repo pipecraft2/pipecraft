@@ -2,7 +2,6 @@
  * IPC handlers that replace @electron/remote. Registered once from background.js.
  */
 import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from "electron";
-import log from "electron-log/main";
 import { openExternalIfAllowed } from "./externalLinks";
 
 function senderWindow(event) {
@@ -18,25 +17,20 @@ export function registerIpcHandlers() {
   );
 
   ipcMain.handle("shell:openExternal", (_event, url) => openExternalIfAllowed(url));
-  ipcMain.handle("shell:openPath", (_event, p) => shell.openPath(String(p)));
+  ipcMain.handle("shell:openPath", (_event, p) => shell.openPath(p));
 
   ipcMain.on("app:getVersionSync", (event) => {
     event.returnValue = app.getVersion();
   });
   ipcMain.on("app:getPathSync", (event, name) => {
-    try {
-      event.returnValue = app.getPath(name);
-    } catch (err) {
-      log.error("app.getPath failed for", name, err);
-      event.returnValue = null;
-    }
+    event.returnValue = app.getPath(name);
   });
   ipcMain.on("app:isPackagedSync", (event) => {
     event.returnValue = app.isPackaged;
   });
 
   ipcMain.handle("clipboard:writeText", (_event, text) => {
-    clipboard.writeText(String(text));
+    clipboard.writeText(text);
   });
 
   registerPtyHandlers();
@@ -93,7 +87,7 @@ function registerPtyHandlers() {
   ipcMain.on("pty:write", (_e, id, data) => ptys.get(id)?.write(data));
   ipcMain.on("pty:resize", (_e, id, cols, rows) => {
     const p = ptys.get(id);
-    if (p) p.resize(Math.max(cols | 0, 1), Math.max(rows | 0, 1));
+    if (p) p.resize(cols, rows);
   });
   ipcMain.on("pty:kill", (_e, id) => {
     const p = ptys.get(id);
