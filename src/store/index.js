@@ -5,7 +5,6 @@ import Docker from "dockerode";
 import os from "os";
 import fs from "fs";
 import path from "path";
-import { imageExists } from "dockerode-utils";
 import {
   detectEngine,
   detectionIsStale,
@@ -7057,8 +7056,13 @@ export default new Vuex.Store({
       const PLATFORM = "linux/amd64";
       const imageNameWithTag = imageName.indexOf(":") > 0 ? imageName : `${imageName}:latest`;
 
-      let gotImg = await imageExists(docker, imageNameWithTag);
-      if (gotImg) return;
+      // Already pulled? inspect() answers 404 for an image the engine doesn't have.
+      try {
+        await docker.getImage(imageNameWithTag).inspect();
+        return;
+      } catch (err) {
+        if (!err || err.statusCode !== 404) throw err;
+      }
 
       commit("activatePullLoader");
       console.log(`Pulling image ${imageNameWithTag} (${PLATFORM})`);

@@ -69,7 +69,6 @@ export default defineConfig({
       renderer: {
         resolve: {
           dockerode: { type: "cjs" },
-          "dockerode-utils": { type: "cjs" },
         },
       },
     }),
