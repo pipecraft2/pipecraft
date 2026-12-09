@@ -171,16 +171,10 @@ const RENDERER_DIR = path.join(__dirname, "..", "renderer");
 /** Serves bundle/renderer over app://./ (replaces vue-cli createProtocol). */
 function registerAppProtocol() {
   protocol.handle("app", (request) => {
-    let rel;
-    try {
-      rel = decodeURIComponent(new URL(request.url).pathname).replace(/^\/+/, "") || "index.html";
-    } catch {
-      return new Response("Bad request", { status: 400 });
-    }
+    const rel = new URL(request.url).pathname.replace(/^\/+/, "") || "index.html";
     const target = path.normalize(path.join(RENDERER_DIR, rel));
-    // Keep requests inside bundle/renderer. The separator stops a sibling such
-    // as "renderer2" from passing a plain startsWith check.
-    if (target !== RENDERER_DIR && !target.startsWith(RENDERER_DIR + path.sep)) {
+    // Requests must stay inside bundle/renderer.
+    if (!target.startsWith(RENDERER_DIR)) {
       return new Response("Forbidden", { status: 403 });
     }
     return net
