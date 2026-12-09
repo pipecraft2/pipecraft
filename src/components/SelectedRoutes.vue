@@ -101,7 +101,6 @@ export default {
 .active {
   color: #1de9b6;
 }
-,
 .flip-list-move {
   transition: transform 0.5s;
 }

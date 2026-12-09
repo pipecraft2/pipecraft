@@ -38,3 +38,6 @@ pnpm-debug.log*
 
 #Electron-builder output
 /dist_electron
+# Vite bundle and electron-builder output
+/bundle
+/electron-out
