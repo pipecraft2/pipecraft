@@ -156,7 +156,6 @@ autoUpdater.on("update-downloaded", (info) => {
   sendToRenderer("update-downloaded", { version: info && info.version });
 });
 
-// Scheme must be registered before the app is ready
 // Scheme must be registered before the app is ready. Keeping app:// (instead
 // of file://) keeps the renderer origin, so existing localStorage (engine
 // default, skipped update version, saved UI state) survives the upgrade.
