@@ -58,7 +58,7 @@
           </p>
           <v-alert
             v-if="startError"
-            type="error"
+            :type="startErrorType"
             dense
             class="mb-4"
           >
@@ -106,7 +106,7 @@
             choose again at launch.
           </div>
         </template>
-        <v-alert v-else-if="startError" type="error" dense>
+        <v-alert v-else-if="startError" :type="startErrorType" dense>
           {{ startError }}
         </v-alert>
       </v-card-text>
@@ -126,6 +126,7 @@
 
 <script>
 import { shell } from "@/utils/electronBridge";
+import { DOCKER_BLOCKED_BY_PODMAN } from "@/utils/containerRuntime";
 import { mapState } from "vuex";
 
 export default {
@@ -143,6 +144,7 @@ export default {
       needInstallWarning: (state) => state.containerRuntime.needInstallWarning,
       starting: (state) => state.containerRuntime.starting,
       startError: (state) => state.containerRuntime.startError,
+      startErrorCode: (state) => state.containerRuntime.startErrorCode,
       startErrorDismissed: (state) => state.containerRuntime.startErrorDismissed,
       sessionEngine: (state) => state.containerRuntime.sessionEngine,
       dockerInstalled: (state) => state.containerRuntime.available.docker,
@@ -170,9 +172,14 @@ export default {
       }
       return "Container engine";
     },
+    startErrorType() {
+      return this.startErrorCode === DOCKER_BLOCKED_BY_PODMAN ? "warning" : "error";
+    },
     startingText() {
-      const name = this.sessionEngine === "podman" ? "Podman" : "Docker";
-      return `Starting ${name}. This can take up to a minute.`;
+      if (this.sessionEngine === "podman") {
+        return "Starting Podman. This can take up to a minute.";
+      }
+      return "Starting Docker. If Podman is using the Docker pipe, it is paused and started again afterward. This can take a couple of minutes.";
     },
     dockerStatusLabel() {
       if (!this.dockerInstalled) {
@@ -201,7 +208,9 @@ export default {
       try {
         await this.$store.dispatch("bootstrapContainerRuntime");
       } catch (error) {
-        console.error("Failed to start container engine:", error);
+        if (error?.code !== DOCKER_BLOCKED_BY_PODMAN) {
+          console.error("Failed to start container engine:", error);
+        }
       }
     },
     async handleChoose(engine) {
@@ -212,7 +221,9 @@ export default {
           start: true,
         });
       } catch (error) {
-        console.error("Failed to start container engine:", error);
+        if (error?.code !== DOCKER_BLOCKED_BY_PODMAN) {
+          console.error("Failed to start container engine:", error);
+        }
       }
     },
     async handleRetry() {
@@ -226,7 +237,9 @@ export default {
           start: true,
         });
       } catch (error) {
-        console.error("Failed to start container engine:", error);
+        if (error?.code !== DOCKER_BLOCKED_BY_PODMAN) {
+          console.error("Failed to start container engine:", error);
+        }
       }
     },
   },

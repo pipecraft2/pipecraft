@@ -963,6 +963,92 @@ function spawnDetached(command, args = []) {
   child.unref();
 }
 
+const WINDOWS_DOCKER_ENGINE_PIPE = "\\\\.\\pipe\\docker_engine";
+
+// Podman on Windows also listens on the Docker engine pipe. Docker Desktop
+// 4.85 then panics in startDockerAPIProxy and shows "backend exited before
+// becoming ready". https://github.com/docker/desktop-feedback/issues/578
+async function podmanOwnsDockerEnginePipe() {
+  if (process.platform !== "win32") {
+    return false;
+  }
+  if (!(await probePipe(WINDOWS_DOCKER_ENGINE_PIPE, 800))) {
+    return false;
+  }
+  try {
+    const docker = new Docker({
+      socketPath: WINDOWS_DOCKER_ENGINE_PIPE,
+      timeout: 4000,
+    });
+    const version = await docker.version();
+    return identifyEngineFromVersion(version) === "podman";
+  } catch {
+    return false;
+  }
+}
+
+const DOCKER_BLOCKED_BY_PODMAN = "DOCKER_BLOCKED_BY_PODMAN";
+
+function dockerBlockedByPodmanError() {
+  const error = new Error(
+    "Podman is still using \\\\.\\pipe\\docker_engine, so Docker Desktop was not started. " +
+      'Stop the Podman machine with "podman machine stop", then retry Docker. ' +
+      "Or choose Podman, which can keep running."
+  );
+  error.code = DOCKER_BLOCKED_BY_PODMAN;
+  return error;
+}
+
+async function podmanMachineTarget() {
+  const podmanBin = findPodmanBinary();
+  if (!podmanBin) {
+    return null;
+  }
+  try {
+    const listRaw = await runCli(podmanBin, ["machine", "list", "--format", "json"], CLI_TIMEOUT_MS);
+    const machineName = defaultMachineName(parseMachineList(listRaw));
+    return { podmanBin, nameArgs: machineName ? [machineName] : [] };
+  } catch {
+    return { podmanBin, nameArgs: [] };
+  }
+}
+
+// Docker Desktop 4.85 panics if it binds this pipe while Podman still holds it.
+// Stop the machine, let the pipe go, start Docker, then start Podman again.
+async function pausePodmanHoldingDockerPipe() {
+  if (!(await podmanOwnsDockerEnginePipe())) {
+    return null;
+  }
+  const target = await podmanMachineTarget();
+  if (!target) {
+    throw dockerBlockedByPodmanError();
+  }
+  await stopPodmanMachine(target.podmanBin, target.nameArgs);
+  const started = monotonicNow();
+  while (monotonicNow() - started < 20000) {
+    if (!(await podmanOwnsDockerEnginePipe())) {
+      return target;
+    }
+    await sleep(500);
+  }
+  if (await podmanOwnsDockerEnginePipe()) {
+    throw dockerBlockedByPodmanError();
+  }
+  return target;
+}
+
+function resumePodmanMachine(target) {
+  if (!target?.podmanBin) {
+    return;
+  }
+  startPodmanMachine(target.podmanBin, target.nameArgs).catch((error) => {
+    console.warn(
+      "Docker Desktop is running, but Podman did not start again:",
+      error?.message || error
+    );
+  });
+}
+
 // Start Docker Desktop (Win/mac) or the Docker unit (Linux). Does not wait for the API.
 async function startDockerEngine() {
   if (process.platform === "win32") {
@@ -1018,11 +1104,23 @@ async function ensureDockerRuntime(known = null) {
     }
   }
 
-  await startDockerEngine();
-  if (process.platform === "win32") {
-    await waitForPath("\\\\.\\pipe\\dockerDesktopLinuxEngine", 30000);
+  const pausedPodman = await pausePodmanHoldingDockerPipe();
+  try {
+    await startDockerEngine();
+    if (process.platform === "win32") {
+      await waitForPath("\\\\.\\pipe\\dockerDesktopLinuxEngine", 30000);
+    }
+    const runtime = await waitForEngineReady("docker", DOCKER_READY_TIMEOUT_MS, already);
+    if (pausedPodman) {
+      resumePodmanMachine(pausedPodman);
+    }
+    return runtime;
+  } catch (error) {
+    if (pausedPodman) {
+      resumePodmanMachine(pausedPodman);
+    }
+    throw error;
   }
-  return waitForEngineReady("docker", DOCKER_READY_TIMEOUT_MS, already);
 }
 
 // Make Podman usable: start machine (Win/mac) or socket/service (Linux) if needed.
@@ -1647,6 +1745,7 @@ export {
   detectEngine,
   detectionIsStale,
   detectRuntimes,
+  DOCKER_BLOCKED_BY_PODMAN,
   engineDisplayName,
   ensureDockerRuntime,
   ensurePodmanRuntime,

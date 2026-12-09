@@ -12,6 +12,21 @@ const runtimeDeps = Object.keys(pkg.dependencies);
 const isRuntimeDep = (id) =>
   runtimeDeps.some((dep) => id === dep || id.startsWith(`${dep}/`));
 
+// Renderer shim for node:crypto. Must not read crypto.fips (deprecated).
+// Use the Electron renderer’s global require. createRequire(import.meta.url)
+// fails in dev: Vite’s URL is http://localhost:8080/..., not a file path.
+function cryptoRendererShim() {
+  return [
+    "const crypto = require(\"crypto\");",
+    "export default crypto;",
+    "export const createHash = crypto.createHash;",
+    "export const createHmac = crypto.createHmac;",
+    "export const randomBytes = crypto.randomBytes;",
+    "export const randomUUID = crypto.randomUUID;",
+    "",
+  ].join("\n");
+}
+
 export default defineConfig({
   base: "./",
   resolve: {
@@ -69,6 +84,12 @@ export default defineConfig({
       renderer: {
         resolve: {
           dockerode: { type: "cjs" },
+          // The default builtin shim reads every export, including crypto.fips,
+          // which Node warns about (DEP0093). Export the module without touching
+          // that getter. node:crypto is also applied to the "crypto" import.
+          "node:crypto": {
+            build: () => cryptoRendererShim(),
+          },
         },
       },
     }),

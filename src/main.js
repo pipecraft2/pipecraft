@@ -1,3 +1,4 @@
+import "./utils/configureVue";
 import Vue from "vue";
 import App from "./App.vue";
 import router from "./router";
@@ -18,7 +19,6 @@ Object.defineProperty(Vue.prototype, '$docker', {
 
 // The store reads the current route params (workflowName) in getters.
 router.afterEach((to) => store.commit("setRouteParams", to.params));
-Vue.config.productionTip = false;
 
 new Vue({
   router,
@@ -39,6 +39,9 @@ new Vue({
       })
       .then(() => this.$store.dispatch('bootstrapContainerRuntime'))
       .catch(error => {
+        if (error?.code === "DOCKER_BLOCKED_BY_PODMAN") {
+          return;
+        }
         console.error('Failed to start container engine:', error);
       })
       .finally(() => {

@@ -9,6 +9,7 @@ import {
   detectEngine,
   detectionIsStale,
   detectRuntimes,
+  DOCKER_BLOCKED_BY_PODMAN,
   engineDisplayName,
   ensureDockerRuntime,
   ensurePodmanRuntime,
@@ -87,6 +88,7 @@ export default new Vuex.Store({
       sessionEngine: "",
       starting: false,
       startError: "",
+      startErrorCode: "",
       // User closed the error dialog; startError stays for status tooltips.
       startErrorDismissed: false,
       needChooser: false,
@@ -6710,8 +6712,14 @@ export default new Vuex.Store({
     setRuntimeStarting(state, starting) {
       state.containerRuntime.starting = Boolean(starting);
     },
-    setRuntimeStartError(state, message) {
-      state.containerRuntime.startError = message || "";
+    setRuntimeStartError(state, payload) {
+      if (payload && typeof payload === "object") {
+        state.containerRuntime.startError = payload.message || "";
+        state.containerRuntime.startErrorCode = payload.code || "";
+      } else {
+        state.containerRuntime.startError = payload || "";
+        state.containerRuntime.startErrorCode = "";
+      }
       state.containerRuntime.startErrorDismissed = false;
     },
     dismissRuntimeStartError(state) {
@@ -7369,7 +7377,10 @@ export default new Vuex.Store({
         setCachedRuntime(null);
         commit("setActiveRuntime", null);
         commit("updateDockerStatus", "stopped");
-        commit("setRuntimeStartError", error?.message || String(error));
+        commit("setRuntimeStartError", {
+          message: error?.message || String(error),
+          code: error?.code || "",
+        });
         if (state.containerRuntime.available.docker && state.containerRuntime.available.podman) {
           commit("setNeedChooser", true);
         }
@@ -7418,12 +7429,20 @@ export default new Vuex.Store({
       if (dockerInstalled && podmanInstalled) {
         const preference = state.containerRuntime.preference;
         if (preference === "docker" || preference === "podman") {
-          await dispatch("activateEngine", {
-            engine: preference,
-            persistDefault: false,
-            start: true,
-            known: knownFor(preference),
-          });
+          try {
+            await dispatch("activateEngine", {
+              engine: preference,
+              persistDefault: false,
+              start: true,
+              known: knownFor(preference),
+            });
+          } catch (error) {
+            // The chooser already explains this. It is not a failed startup.
+            if (error?.code === DOCKER_BLOCKED_BY_PODMAN) {
+              return { needChooser: true };
+            }
+            throw error;
+          }
           return { needChooser: false };
         }
         commit("setNeedChooser", true);
