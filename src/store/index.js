@@ -1,6 +1,7 @@
 import Vue from "vue";
 import Vuex from "vuex";
 import yaml from 'js-yaml';
+import Docker from "dockerode";
 import os from "os";
 import fs from "fs";
 import path from "path";
@@ -21,14 +22,13 @@ import {
   setCachedRuntime,
 } from "../utils/containerRuntime";
 import { getWorkflowConfigPath } from "../utils/scriptsPath";
-var _ = require("lodash");
-const Swal = require("sweetalert2");
-const slash = require("slash");
-const { dialog } = require("@electron/remote");
+import _ from "lodash";
+import Swal from "sweetalert2";
+import slash from "slash";
+import { dialog } from "@/utils/electronBridge";
 
 // Build a dockerode client for the currently selected Docker/Podman runtime.
 function getDockerInstance(runtime = getCachedRuntime()) {
-  const Docker = require("dockerode");
   const options = runtime?.options || getResolvedDockerodeOptions();
   return new Docker(options);
 }

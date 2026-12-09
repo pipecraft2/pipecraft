@@ -107,11 +107,11 @@
 </template>
 
 <script>
-const { shell } = require("electron");
-const { dialog } = require("@electron/remote");
-const slash = require("slash");
-const fs = require("fs");
-var JSONfn = require("json-fn");
+import { shell } from "@/utils/electronBridge";
+import { dialog } from "@/utils/electronBridge";
+import slash from "slash";
+import fs from "fs";
+import JSONfn from "json-fn";
 import { mapGetters } from "vuex";
 
 export default {

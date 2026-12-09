@@ -33,7 +33,7 @@
 </template>
 
 <script>
-const { shell } = require("electron");
+import { shell } from "@/utils/electronBridge";
 export default {
   computed: {
     input() {

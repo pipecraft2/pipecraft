@@ -306,7 +306,7 @@
 </template>
 
 <script>
-const { shell } = require("electron");
+import { shell } from "@/utils/electronBridge";
 import InputNumeric from "../components/InputNumeric.vue";
 import InputLink from "../components/InputLink.vue";
 import InputBool from "../components/InputBool.vue";

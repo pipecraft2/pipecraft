@@ -191,38 +191,17 @@
 </template>
 
 <script>
-const pty = require("@electron/remote").require("node-pty-prebuilt-multiarch");
-const { clipboard } = require("electron");
-import os from "os";
-import "xterm/css/xterm.css";
-import { Terminal } from "xterm";
-import { FitAddon } from "xterm-addon-fit";
-var term;
-var shell = os.platform() === "win32" ? "powershell.exe" : "bash";
-var ptyProc = pty.spawn(shell, [], {
-  name: "xterm-color",
-});
-term = new Terminal({
-  theme: { background: "#454442" },
-  rows: 35,
-  experimentalCharAtlas: "dynamic",
-});
+import { clipboard, pty } from "@/utils/electronBridge";
+import "@xterm/xterm/css/xterm.css";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
 
-const fitAddon = new FitAddon();
-term.loadAddon(fitAddon);
-term.onData((data) => {
-  ptyProc.write(data);
-});
-ptyProc.on("data", function (data) {
-  term.write(data);
-});
-term.onResize((size) => {
-  ptyProc.resize(
-    Math.max(size ? size.cols : term.cols, 1),
-    Math.max(size ? size.rows : term.rows, 1)
-  );
-  fitAddon.fit();
-});
+// The shell (node-pty) runs in the main process and is started when this view
+// opens, instead of at app start through @electron/remote.
+let term = null;
+let fitAddon = null;
+let ptyId = null;
+let offData = null;
 
 export default {
   created() {
@@ -270,9 +249,29 @@ export default {
       ],
     };
   },
-  mounted() {
+  async mounted() {
+    if (!term) {
+      term = new Terminal({ theme: { background: "#454442" }, rows: 35 });
+      fitAddon = new FitAddon();
+      term.loadAddon(fitAddon);
+      term.onData((data) => ptyId && pty.write(ptyId, data));
+      term.onResize(({ cols, rows }) => ptyId && pty.resize(ptyId, cols, rows));
+    }
     term.open(document.getElementById("terminal"));
     fitAddon.fit();
+    if (!ptyId) {
+      try {
+        ptyId = await pty.spawn({ cols: term.cols, rows: term.rows });
+        offData = pty.onData(ptyId, (data) => term.write(data));
+        pty.onExit(ptyId, () => {
+          if (offData) offData();
+          ptyId = null;
+          term.write("\r\n[shell exited]\r\n");
+        });
+      } catch (err) {
+        term.write(`Could not start a terminal: ${err.message}\r\n`);
+      }
+    }
   },
   beforeDestroy() {},
   name: "ExperMode",
@@ -281,7 +280,7 @@ export default {
   },
   methods: {
     myEventHandler() {
-      fitAddon.fit();
+      if (fitAddon) fitAddon.fit();
     },
     copy2clip(cmd) {
       clipboard.writeText(cmd);

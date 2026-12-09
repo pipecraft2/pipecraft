@@ -5,12 +5,13 @@
  * This module finds the right socket/pipe, remembers the choice, and
  * fixes Windows Podman bind mounts before a container starts.
  */
-const { execFile, execFileSync, spawn } = require("child_process");
-const fs = require("fs");
-const net = require("net");
-const os = require("os");
-const path = require("path");
-const { promisify } = require("util");
+import { execFile, execFileSync, spawn } from "child_process";
+import fs from "fs";
+import net from "net";
+import os from "os";
+import path from "path";
+import { promisify } from "util";
+import Docker from "dockerode";
 
 const execFileAsync = promisify(execFile);
 
@@ -117,7 +118,7 @@ async function pingRuntime(candidate, timeout = 5000) {
   if (!candidate?.options) {
     return null;
   }
-  const Docker = require("dockerode");
+  
   const docker = new Docker({ ...candidate.options, timeout });
   const version = await docker.version();
   const engine = identifyEngineFromVersion(version) || candidate.engine;
@@ -1637,7 +1638,7 @@ function writeWslResourceConfig({ memoryGb, processors }) {
   fs.writeFileSync(wslConfigPath, content, "utf8");
 }
 
-module.exports = {
+export {
   PREFERENCES,
   appendBindOption,
   applyEngineHostConfig,

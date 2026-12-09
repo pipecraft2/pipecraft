@@ -125,7 +125,7 @@
 </template>
 
 <script>
-const { shell } = require("electron");
+import { shell } from "@/utils/electronBridge";
 import { mapState } from "vuex";
 
 export default {

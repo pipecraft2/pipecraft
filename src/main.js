@@ -7,9 +7,9 @@ import vuetify from "./plugins/vuetify";
 import { sync } from "vuex-router-sync";
 import os from 'os'
 import '@mdi/font/css/materialdesignicons.css';
-const Docker = require('dockerode');
+import Docker from "dockerode";
 // Fresh dockerode client each access so Docker↔Podman switches take effect.
-const { getResolvedDockerodeOptions } = require("./utils/containerRuntime");
+import { getResolvedDockerodeOptions } from "./utils/containerRuntime";
 
 Object.defineProperty(Vue.prototype, '$docker', {
   get() {

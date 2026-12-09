@@ -10,9 +10,9 @@
  *   "folder-rw" - the file's folder, writable (tools that write indexes next to the file)
  * Modes are keyed by script name so they also apply to loaded older configs.
  */
-const fs = require("fs");
-const path = require("path");
-const slash = require("slash");
+import fs from "fs";
+import path from "path";
+import slash from "slash";
 
 const MOUNT_ROOT = "/extraFiles";
 
@@ -100,7 +100,7 @@ function buildFileBinds(inputs, isHidden, scriptName) {
   return entries.map((entry) => bindFor(entry, modes[entry.input.name]));
 }
 
-module.exports = {
+export {
   buildFileBinds,
   containerPathsByInput,
   isFileInputInUse,

@@ -11,12 +11,12 @@
  * and the image that builds the index, so an edited database or a new tool
  * version gets a fresh index instead of a stale one.
  */
-const crypto = require("crypto");
-const fs = require("fs");
-const path = require("path");
-const slash = require("slash");
-const { getUserDataPath } = require("./scriptsPath");
-const { isFileInputInUse } = require("./fileMounts");
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import slash from "slash";
+import { getUserDataPath } from "./scriptsPath";
+import { isFileInputInUse } from "./fileMounts";
 
 const CACHE_MOUNT = "/dbcache";
 const INFO_FILE = "info.json";
@@ -176,7 +176,7 @@ function removeCacheEntries(ids) {
     .forEach((dir) => fs.rmSync(dir, { recursive: true, force: true }));
 }
 
-module.exports = {
+export {
   getCacheRoot,
   listCacheEntries,
   prepareDbCacheBind,

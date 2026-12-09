@@ -210,15 +210,15 @@
 </template>
 
 <script>
-const { exec, execFile } = require("child_process");
-const fs = require("fs");
+import { exec, execFile } from "child_process";
+import fs from "fs";
 import os from "os";
 import { mapState, mapGetters } from "vuex";
 import { applyPodmanMachineResources, dockerDesktopWindowsExe, writeWslResourceConfig } from "../utils/containerRuntime";
 import { getCacheRoot, listCacheEntries, removeCacheEntries } from "../utils/dbCache";
 const CPU = os.cpus().length;
 const MEM = Number((os.totalmem() / 1024 ** 3).toFixed(0));
-const Swal = require("sweetalert2");
+import Swal from "sweetalert2";
 
 const CACHE_STATUS = {
   ok: { label: "Ready", color: "teal accent-3", hint: "Up to date with the source file." },
@@ -348,7 +348,7 @@ export default {
       const root = getCacheRoot();
       try {
         fs.mkdirSync(root, { recursive: true });
-        const error = await require("@electron/remote").shell.openPath(root);
+        const error = await shell.openPath(root);
         if (error) throw new Error(error);
       } catch (error) {
         console.error(`Opening ${root} failed:`, error);

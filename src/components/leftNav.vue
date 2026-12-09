@@ -121,9 +121,9 @@
 </template>
 
 <script>
-const Swal = require("sweetalert2");
-const slash = require("slash");
-const { dialog } = require("@electron/remote");
+import Swal from "sweetalert2";
+import slash from "slash";
+import { dialog } from "@/utils/electronBridge";
 
 import Run from "./Run";
 import SelectedRoutes from "./SelectedRoutes";

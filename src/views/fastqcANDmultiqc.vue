@@ -103,7 +103,7 @@ import {
   reclaimBindMountOwnership,
 } from "../utils/containerRuntime";
 
-const { shell } = require("electron");
+import { shell } from "@/utils/electronBridge";
 
 export default {
   name: "fastqcANDmultiqc",
