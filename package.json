@@ -54,7 +54,7 @@
     "envfile": "^6.14.0",
     "eslint": "^8.57.0",
     "eslint-plugin-vue": "^9.33.0",
-    "js-yaml": "4.3.1",
+    "js-yaml": "4.3.3",
     "json-fn": "^1.1.1",
     "lodash": "^4.17.21",
     "sass": "^1.94.0",
@@ -79,5 +79,8 @@
   "engines": {
     "node": ">=22.12.0"
   },
-  "description": "PipeCraft2: desktop application for metabarcoding data analysis."
+  "description": "PipeCraft2: desktop application for metabarcoding data analysis.",
+  "resolutions": {
+    "js-yaml": "4.3.3"
+  }
 }
