@@ -2,6 +2,7 @@
   "name": "PipeCraft2_v1.3.2",
   "version": "1.3.2",
   "private": true,
+  "license": "MIT",
   "author": {
     "name": "Sten Anslan",
     "email": "sten.anslan@ut.ee",
