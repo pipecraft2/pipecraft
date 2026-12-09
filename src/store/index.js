@@ -6760,9 +6760,6 @@ export default new Vuex.Store({
     setRouteParams(state, params) {
       state.routeParams = { ...params };
     },
-    DraggableUpdate(state, value) {
-      state.selectedSteps = value;
-    },
     blastSwitch(state, value) {
       if (value == "blastn") {
         state.vsearch_OTUs[6].extraInputs[1].value = 11;
