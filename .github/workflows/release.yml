@@ -47,9 +47,11 @@ jobs:
       - name: Use Node.js
         uses: actions/setup-node@v4
         with:
-          # Electron 45 / Vite 7 / electron-builder 26 need Node >= 22.12.
+          # Node 26 is the current Active LTS (supported until 2029-04). The build
+          # was verified on Node 22, 24 and 26 LTS. package.json still allows
+          # Node >= 22.12 for local builds.
           # No native compilation step: node-pty ships N-API prebuilds.
-          node-version: "22"
+          node-version: "26"
           cache: yarn
 
       - name: Install dependencies
