@@ -4,7 +4,6 @@ import router from "./router";
 import store from "./store";
 import './assets/swal.scss';
 import vuetify from "./plugins/vuetify";
-import { sync } from "vuex-router-sync";
 import os from 'os'
 import '@mdi/font/css/materialdesignicons.css';
 import Docker from "dockerode";
@@ -17,7 +16,8 @@ Object.defineProperty(Vue.prototype, '$docker', {
   }
 });
 
-sync(store, router);
+// The store reads the current route params (workflowName) in getters.
+router.afterEach((to) => store.commit("setRouteParams", to.params));
 Vue.config.productionTip = false;
 
 new Vue({

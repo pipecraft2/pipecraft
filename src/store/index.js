@@ -62,6 +62,8 @@ Vue.use(Vuex);
 
 export default new Vuex.Store({
   state: {
+    // Params of the current route (kept in step by router.afterEach in main.js).
+    routeParams: {},
     systemSpecs: {
       os: null,
       architecture: null,
@@ -6517,9 +6519,9 @@ export default new Vuex.Store({
     },
     customWorkflowReady: (state) => {
       let Ready = [];
-      if (state.route.params.workflowName) {
+      if (state.routeParams.workflowName) {
         Ready.push(true);
-        state[state.route.params.workflowName].forEach((step) => {
+        state[state.routeParams.workflowName].forEach((step) => {
           if (step.selected == true || step.selected == "always") {
             step.Inputs.forEach((input) => {
               if (
@@ -6754,6 +6756,9 @@ export default new Vuex.Store({
       state.selectedSteps = [];
       let step = _.cloneDeep(payload.step);
       state.selectedSteps.push(step);
+    },
+    setRouteParams(state, params) {
+      state.routeParams = { ...params };
     },
     DraggableUpdate(state, value) {
       state.selectedSteps = value;
