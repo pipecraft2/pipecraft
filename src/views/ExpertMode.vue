@@ -196,24 +196,30 @@ import "@xterm/xterm/css/xterm.css";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 
-// The shell (node-pty) runs in the main process and is started when this view
-// opens, instead of at app start through @electron/remote.
-let term = null;
-let fitAddon = null;
-let ptyId = null;
-let offData = null;
-let offExit = null;
-
+// One xterm + one shell (node-pty, running in the main process) per Expert mode
+// view. The route is wrapped in <keep-alive> (App.vue), so leaving the page keeps
+// the session and its scrollback and coming back does not call term.open() again.
+// The terminal and the shell are disposed when the app closes.
 export default {
+  name: "ExpertMode",
   created() {
+    // Plain instance fields (not reactive): the xterm/pty handles must not be proxied.
+    this.term = null;
+    this.fitAddon = null;
+    this.ptyId = null;
+    this.offData = null;
+    this.offExit = null;
+    this.starting = false;
     window.addEventListener("resize", this.myEventHandler);
+    window.addEventListener("beforeunload", this.disposeTerminal);
   },
-  destroyed() {
+  beforeDestroy() {
     window.removeEventListener("resize", this.myEventHandler);
+    window.removeEventListener("beforeunload", this.disposeTerminal);
+    this.disposeTerminal();
   },
   data() {
     return {
-      term: null,
       assets: [
         { info: "Show a list of all Images", cmd: "docker images" },
         { info: "Download an image", cmd: "docker pull REPO/IMAGE:TAG" },
@@ -250,42 +256,64 @@ export default {
       ],
     };
   },
-  async mounted() {
-    if (!term) {
-      term = new Terminal({ theme: { background: "#454442" }, rows: 35 });
-      fitAddon = new FitAddon();
-      term.loadAddon(fitAddon);
-      term.onData((data) => ptyId && pty.write(ptyId, data));
-      term.onResize(({ cols, rows }) => ptyId && pty.resize(ptyId, cols, rows));
-    }
-    term.open(document.getElementById("terminal"));
-    fitAddon.fit();
-    if (!ptyId) {
-      try {
-        ptyId = await pty.spawn({ cols: term.cols, rows: term.rows });
-        offData = pty.onData(ptyId, (data) => term.write(data));
-        offExit = pty.onExit(ptyId, () => {
-          // The shell is gone: drop both listeners so they do not pile up.
-          if (offData) offData();
-          if (offExit) offExit();
-          offData = null;
-          offExit = null;
-          ptyId = null;
-          term.write("\r\n[shell exited]\r\n");
-        });
-      } catch (err) {
-        term.write(`Could not start a terminal: ${err.message}\r\n`);
-      }
-    }
+  mounted() {
+    // Runs once: with keep-alive the view is not mounted again on re-entry.
+    this.term = new Terminal({ theme: { background: "#454442" }, rows: 35 });
+    this.fitAddon = new FitAddon();
+    this.term.loadAddon(this.fitAddon);
+    this.term.onData((data) => this.ptyId && pty.write(this.ptyId, data));
+    this.term.onResize(
+      ({ cols, rows }) => this.ptyId && pty.resize(this.ptyId, cols, rows)
+    );
+    this.term.open(document.getElementById("terminal"));
+    this.fitAddon.fit();
   },
-  beforeDestroy() {},
-  name: "ExperMode",
-  components: {
-    // SelectedRoutes,
+  activated() {
+    // Every time the view is shown (including the first time).
+    if (!this.term) return;
+    this.fitAddon.fit();
+    if (!this.ptyId) this.startShell();
+    this.term.focus();
   },
   methods: {
+    async startShell() {
+      if (this.starting) return;
+      this.starting = true;
+      try {
+        const id = await pty.spawn({ cols: this.term.cols, rows: this.term.rows });
+        this.ptyId = id;
+        this.offData = pty.onData(id, (data) => this.term && this.term.write(data));
+        this.offExit = pty.onExit(id, () => {
+          // The shell is gone: drop both listeners so they do not pile up.
+          this.removePtyListeners();
+          this.ptyId = null;
+          if (this.term) this.term.write("\r\n[shell exited]\r\n");
+        });
+      } catch (err) {
+        if (this.term) this.term.write(`Could not start a terminal: ${err.message}\r\n`);
+      } finally {
+        this.starting = false;
+      }
+    },
+    removePtyListeners() {
+      if (this.offData) this.offData();
+      if (this.offExit) this.offExit();
+      this.offData = null;
+      this.offExit = null;
+    },
+    disposeTerminal() {
+      this.removePtyListeners();
+      if (this.ptyId) {
+        pty.kill(this.ptyId);
+        this.ptyId = null;
+      }
+      if (this.term) {
+        this.term.dispose();
+        this.term = null;
+      }
+    },
     myEventHandler() {
-      if (fitAddon) fitAddon.fit();
+      if (this.fitAddon && this.term) this.fitAddon.fit();
     },
     copy2clip(cmd) {
       clipboard.writeText(cmd);

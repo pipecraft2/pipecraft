@@ -9,7 +9,7 @@ import { app, protocol, BrowserWindow, dialog, ipcMain, net, session, shell } fr
 import log from "electron-log/main";
 import { autoUpdater } from "electron-updater";
 import { syncServiceScripts } from "./utils/scriptsPath";
-import { registerIpcHandlers } from "./main/ipc";
+import { registerIpcHandlers, killAllPtys } from "./main/ipc";
 
 const isDevelopment = !app.isPackaged;
 log.initialize();
@@ -256,6 +256,10 @@ app.on("activate", () => {
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
 registerIpcHandlers();
+
+// Do not leave Expert mode shells running after the app is closed.
+app.on("before-quit", killAllPtys);
+app.on("will-quit", killAllPtys);
 
 app.whenReady().then(() => {
   registerAppProtocol();

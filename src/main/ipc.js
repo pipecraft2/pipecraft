@@ -49,9 +49,23 @@ export function registerIpcHandlers() {
   registerPtyHandlers();
 }
 
+// Every shell started for Expert mode; killed when the app quits.
+const ptys = new Map();
+
+/** Kill all Expert mode shells (called on before-quit / will-quit). */
+export function killAllPtys() {
+  for (const proc of ptys.values()) {
+    try {
+      proc.kill();
+    } catch {
+      // already gone
+    }
+  }
+  ptys.clear();
+}
+
 /** Expert mode terminal: node-pty runs in the main process, xterm.js in the renderer. */
 function registerPtyHandlers() {
-  const ptys = new Map();
   let nextId = 1;
 
   ipcMain.handle("pty:spawn", (event, opts = {}) => {
