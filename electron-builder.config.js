@@ -36,14 +36,17 @@ module.exports = {
     description: "PipeCraft is a desktop application for metabarcoding data analysis.",
     // Desktop file Exec=… --no-sandbox (CLI AppImage uses afterPack wrapper)
     executableArgs: ["--no-sandbox"],
+    // electron-builder 26: [Desktop Entry] keys go under desktop.entry.
     desktop: {
-      Name: "PipeCraft2",
-      Comment: "Software for metabarcoding data analysis",
-      Categories: "Science;Biology;Bioinformatics",
-      Terminal: false,
-      Type: "Application",
-      StartupNotify: true,
-      StartupWMClass: "pipecraft",
+      entry: {
+        Name: "PipeCraft2",
+        Comment: "Software for metabarcoding data analysis",
+        Categories: "Science;Biology;Bioinformatics",
+        Terminal: false,
+        Type: "Application",
+        StartupNotify: true,
+        StartupWMClass: "pipecraft",
+      },
     },
   },
   appImage: {
@@ -92,7 +95,13 @@ module.exports = {
     "!**/node_modules/*/{test,__tests__,tests,powered-test,example,examples}",
     "!**/node_modules/*.d.ts",
     "!**/node_modules/.bin",
+    // node-pty ships N-API prebuilds for every platform; never package a
+    // locally compiled build/ (it would be the wrong OS when cross-building).
+    "!**/node_modules/@homebridge/node-pty-prebuilt-multiarch/build/**",
   ],
+  // No native rebuild: all native deps are N-API prebuilds (node-pty) or
+  // optional (ssh2/cpu-features). This also allows building Windows on Linux.
+  npmRebuild: false,
   // Native addons must live outside app.asar to be loadable.
   asarUnpack: [
     "**/node_modules/@homebridge/node-pty-prebuilt-multiarch/**",

@@ -216,6 +216,7 @@ import os from "os";
 import { mapState, mapGetters } from "vuex";
 import { applyPodmanMachineResources, dockerDesktopWindowsExe, writeWslResourceConfig } from "../utils/containerRuntime";
 import { getCacheRoot, listCacheEntries, removeCacheEntries } from "../utils/dbCache";
+import { shell } from "@/utils/electronBridge";
 const CPU = os.cpus().length;
 const MEM = Number((os.totalmem() / 1024 ** 3).toFixed(0));
 import Swal from "sweetalert2";

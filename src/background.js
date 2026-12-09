@@ -262,9 +262,11 @@ app.whenReady().then(() => {
     );
   }
   createWindow();
-  // DevTools Vue extension is only present in local/dev layouts, not AppImage.
+  // devtools5 is a Manifest V2 Vue devtools build: Chromium 156 only partly
+  // loads it (chrome.browserAction is gone), so it is opt-in now. For Vue 2
+  // debugging use the standalone app: `npx @vue/devtools@6`.
   const devtoolsPath = path.join(app.getAppPath(), "devtools5");
-  if (isDevelopment && fs.existsSync(devtoolsPath)) {
+  if (isDevelopment && process.env.PIPECRAFT_VUE_DEVTOOLS === "1" && fs.existsSync(devtoolsPath)) {
     session.defaultSession.extensions.loadExtension(devtoolsPath).catch((err) => {
       log.warn("Failed to load DevTools extension:", err);
     });
