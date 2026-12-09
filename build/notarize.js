@@ -6,6 +6,15 @@ exports.default = async function notarizing(context) {
     return;
   }
 
+  // Unsigned / not-notarized test builds (e.g. the "Build check" workflow, or a
+  // local `electron-builder --mac` without Apple credentials): skip instead of fail.
+  // The tag-based release workflow does not set this, so a missing secret there
+  // is still an error.
+  if (process.env.SKIP_NOTARIZE === 'true') {
+    console.log('SKIP_NOTARIZE=true: skipping notarization.');
+    return;
+  }
+
   // Check if environment variables are set
   if (!process.env.APPLE_ID || !process.env.APPLE_APP_SPECIFIC_PASSWORD) {
     throw new Error('APPLE_ID and APPLE_APP_SPECIFIC_PASSWORD must be set in .env file');
