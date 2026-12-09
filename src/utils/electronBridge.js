@@ -25,7 +25,9 @@ export const shell = {
 export const app = {
   getVersion: () => requireBridge().app.getVersion(),
   getPath: (name) => requireBridge().app.getPath(name),
-  isPackaged: () => requireBridge().app.isPackaged(),
+  get isPackaged() {
+    return requireBridge().app.isPackaged;
+  },
 };
 
 export const clipboard = {

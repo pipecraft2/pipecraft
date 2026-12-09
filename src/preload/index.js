@@ -31,7 +31,8 @@ const api = {
     // Synchronous on purpose: scriptsPath/dbCache resolve paths synchronously.
     getVersion: () => ipcRenderer.sendSync("app:getVersionSync"),
     getPath: (name) => ipcRenderer.sendSync("app:getPathSync", name),
-    isPackaged: () => ipcRenderer.sendSync("app:isPackagedSync"),
+    // A plain boolean, like app.isPackaged in the main process.
+    isPackaged: ipcRenderer.sendSync("app:isPackagedSync"),
   },
   clipboard: {
     writeText: (text) => ipcRenderer.invoke("clipboard:writeText", text),

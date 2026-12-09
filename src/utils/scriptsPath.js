@@ -10,7 +10,7 @@ const electronMainApp = process.type === "browser" ? electron.app : undefined;
 function isDevelopment() {
   const app = getElectronApp();
   if (!app) return process.env.NODE_ENV !== "production";
-  return typeof app.isPackaged === "function" ? !app.isPackaged() : !app.isPackaged;
+  return !app.isPackaged;
 }
 
 function getElectronApp() {
