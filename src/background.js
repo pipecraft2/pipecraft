@@ -5,11 +5,12 @@ import fs from "node:fs";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { app, protocol, BrowserWindow, dialog, ipcMain, net, session, shell } from "electron";
+import { app, protocol, BrowserWindow, dialog, ipcMain, net, session } from "electron";
 import log from "electron-log/main";
 import { autoUpdater } from "electron-updater";
 import { syncServiceScripts } from "./utils/scriptsPath";
 import { registerIpcHandlers, killAllPtys } from "./main/ipc";
+import { openExternalIfAllowed } from "./main/externalLinks";
 
 const isDevelopment = !app.isPackaged;
 log.initialize();
@@ -201,16 +202,19 @@ async function createWindow() {
     },
   });
   win.removeMenu();
-    // Add keyboard shortcut for DevTools
-  win.webContents.on('before-input-event', (event, input) => {
-    // Ctrl+Shift+I (Windows/Linux) or Cmd+Opt+I (Mac)
-    if ((input.control || input.meta) && input.shift && input.key.toLowerCase() === 'i') {
-      win.webContents.toggleDevTools();
-    }
-  })
+  // Keyboard shortcut for DevTools: Ctrl+Shift+I (Windows/Linux), Cmd+Opt+I (macOS).
+  // input.code is the physical key, so Option+I on macOS (a dead key) still matches.
+  win.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown" || input.code !== "KeyI") return;
+    const combo =
+      process.platform === "darwin"
+        ? input.meta && input.alt
+        : input.control && input.shift;
+    if (combo) win.webContents.toggleDevTools();
+  });
   // "new-window" was removed in Electron 22.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^(https?|mailto):/i.test(url)) shell.openExternal(url);
+    openExternalIfAllowed(url);
     return { action: "deny" };
   });
   // Never navigate the app window away from the app itself.
@@ -218,7 +222,7 @@ async function createWindow() {
     const devUrl = process.env.VITE_DEV_SERVER_URL;
     if ((devUrl && url.startsWith(devUrl)) || url.startsWith("app://")) return;
     event.preventDefault();
-    if (/^(https?|mailto):/i.test(url)) shell.openExternal(url);
+    openExternalIfAllowed(url);
   });
 
   if (process.env.VITE_DEV_SERVER_URL) {

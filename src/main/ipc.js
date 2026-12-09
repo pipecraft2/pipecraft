@@ -3,8 +3,7 @@
  */
 import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from "electron";
 import log from "electron-log/main";
-
-const ALLOWED_EXTERNAL = /^(https?|mailto):/i;
+import { openExternalIfAllowed } from "./externalLinks";
 
 function senderWindow(event) {
   return BrowserWindow.fromWebContents(event.sender) || undefined;
@@ -18,13 +17,7 @@ export function registerIpcHandlers() {
     dialog.showSaveDialog(senderWindow(event), options || {})
   );
 
-  ipcMain.handle("shell:openExternal", (_event, url) => {
-    if (typeof url !== "string" || !ALLOWED_EXTERNAL.test(url)) {
-      log.warn("Blocked openExternal for", url);
-      return false;
-    }
-    return shell.openExternal(url).then(() => true);
-  });
+  ipcMain.handle("shell:openExternal", (_event, url) => openExternalIfAllowed(url));
   ipcMain.handle("shell:openPath", (_event, p) => shell.openPath(String(p)));
 
   ipcMain.on("app:getVersionSync", (event) => {
