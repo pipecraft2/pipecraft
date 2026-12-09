@@ -30,8 +30,8 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest, ubuntu-latest]
     # electron-builder getCiTag() must see a tag or TRAVIS_TAG, or GitHubPublisher skips
-    # with: publish is not "always" and build is not on tag (vue-cli child processes
-    # sometimes miss GITHUB_REF_TYPE; TRAVIS_TAG is checked first in getCiTag).
+    # with: publish is not "always" and build is not on tag (TRAVIS_TAG is checked
+    # first in getCiTag).
     env:
       TRAVIS_TAG: ${{ github.ref_name }}
 
@@ -47,25 +47,10 @@ jobs:
       - name: Use Node.js
         uses: actions/setup-node@v4
         with:
-          # This repo currently depends on packages that reject Node >=18
-          # (e.g. @achrinza/node-ipc). Node 16 is the most compatible baseline.
-          node-version: "16"
+          # Electron 45 / Vite 7 / electron-builder 26 need Node >= 22.12.
+          # No native compilation step: node-pty ships N-API prebuilds.
+          node-version: "22"
           cache: yarn
-
-      - name: Use Python 3.11 (Windows node-gyp)
-        if: runner.os == 'Windows'
-        uses: actions/setup-python@v5
-        with:
-          # Python 3.12 removed distutils; node-gyp on Node 16 often still imports it.
-          python-version: "3.11"
-
-      - name: Pin node-gyp to Python 3.11 (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $py = python -c "import sys; print(sys.executable)"
-          "PYTHON=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "npm_config_python=$py" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Install dependencies
         run: yarn install --frozen-lockfile
