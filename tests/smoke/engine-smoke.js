@@ -1,17 +1,22 @@
-// Linux engine smoke test: PipeCraft's real engine modules in plain Node.
+// Engine smoke test: PipeCraft's real engine modules in plain Node.
 // EXPECT=<docker|podman>-<rootful|rootless> node tests/smoke/engine-smoke.js
+// EXPECT may be omitted on macOS/Windows: the engine found is only reported.
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const rt = require("../../src/utils/containerRuntime");
 const { ensureContainerUser } = require("../../src/utils/containerUser");
 const cl = require("../../src/utils/containerLaunch");
-const { ensureImage } = require("../../src/utils/images");
+const { AMD64, ensureImage } = require("../../src/utils/images");
+const hostInfo = require("../../src/utils/hostInfo");
 
-const [engine, kind] = (process.env.EXPECT || "").split("-");
+const expect = process.env.EXPECT || "";
+const [engine, kind] = expect.split("-");
+const linux = process.platform === "linux";
 const BUSYBOX = "docker.io/library/busybox:1.36";
-const uid = process.getuid();
-const gid = process.getgid();
+// Linux CI pulls as before; macOS/Windows pull the amd64 image the app runs.
+const pullOptions = linux ? {} : { platform: AMD64 };
+const { uid, gid } = hostInfo; // null on Windows
 let failed = 0;
 const check = (name, ok, detail = "") => {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` (${detail})` : ""}`);
@@ -19,21 +24,39 @@ const check = (name, ok, detail = "") => {
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// No EXPECT on macOS/Windows: use the engine that answers, Docker first.
+async function connectAny() {
+  for (const name of ["docker", "podman"]) {
+    const known = rt.getKnownRuntime(name);
+    const ensure = name === "podman" ? rt.ensurePodmanRuntime : rt.ensureDockerRuntime;
+    const runtime = await ensure(known).catch(() => null);
+    if (runtime?.options) return runtime;
+  }
+  return null;
+}
+
 (async () => {
   rt.detectRuntimes();
-  const known = rt.getKnownRuntime(engine);
-  const runtime = engine === "podman" ? await rt.ensurePodmanRuntime(known) : await rt.ensureDockerRuntime(known);
+  let runtime;
+  if (!expect && !linux) {
+    runtime = await connectAny();
+  } else {
+    const known = rt.getKnownRuntime(engine);
+    runtime = engine === "podman" ? await rt.ensurePodmanRuntime(known) : await rt.ensureDockerRuntime(known);
+  }
   rt.setCachedRuntime(runtime);
   const where = runtime?.options?.socketPath || JSON.stringify(runtime?.options);
-  check("engine detected", runtime?.engine === engine && runtime.rootless === (kind === "rootless"),
-    `${runtime?.engine} rootless=${runtime?.rootless} at ${where}`);
+  const found = `${runtime?.engine} rootless=${runtime?.rootless} at ${where}`;
+  if (!expect && !linux) console.log(`INFO engine detected (${found})`);
+  else check("engine detected", runtime?.engine === engine && runtime.rootless === (kind === "rootless"), found);
   const docker = rt.getDocker();
 
   await docker.getImage(BUSYBOX).remove({ force: true }).catch(() => {});
-  check("busybox pull", (await ensureImage(docker, BUSYBOX)) === true && (await ensureImage(docker, BUSYBOX)) === false);
+  check("busybox pull", (await ensureImage(docker, BUSYBOX, pullOptions)) === true && (await ensureImage(docker, BUSYBOX, pullOptions)) === false);
 
   const mode = await ensureContainerUser({ docker, runtime });
-  const want = kind === "rootless" ? "0:0" : `${uid}:${gid}`;
+  // macOS/Windows hosts are not probed: containers run as 0:0 (containerUser.js).
+  const want = !linux || kind === "rootless" ? "0:0" : `${uid}:${gid}`;
   check("probe user", mode.user === want && !mode.warning, `got ${mode.user} (${mode.mode}), want ${want}`);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pc-smoke-"));
@@ -41,12 +64,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     imageName: BUSYBOX, containerName: "pc-smoke-write", binds: [`${dir}:/w`],
     command: ["sh", "-c", "mkdir -p /w/sub && echo hi > /w/sub/f && touch /w/g"],
   }, { userMode: mode });
+  // Ownership is only checked on Linux; macOS/Windows VMs map it to the host user.
   const files = ["sub", "sub/f", "g"].map((f) => fs.statSync(path.join(dir, f)));
-  const owned = files.every((s) => s.uid === uid);
+  const owned = !linux || files.every((s) => s.uid === uid);
   let deleted = false;
   try { fs.rmSync(dir, { recursive: true }); deleted = !fs.existsSync(dir); } catch (e) { console.log(e.message); }
-  check("bind write owned by runner and deletable", run.StatusCode === 0 && owned && deleted,
-    `exit ${run.StatusCode}, owners ${files.map((s) => `${s.uid}:${s.gid}`).join(",")}, deleted=${deleted}`);
+  check(linux ? "bind write owned by runner and deletable" : "bind write present and deletable",
+    run.StatusCode === 0 && owned && deleted,
+    `exit ${run.StatusCode}, ${linux ? `owners ${files.map((s) => `${s.uid}:${s.gid}`).join(",")}, ` : ""}deleted=${deleted}`);
 
   const long = cl.launchContainer(docker, { imageName: BUSYBOX, containerName: "pc-smoke-sleep", command: ["sleep", "300"] },
     { userMode: mode });
