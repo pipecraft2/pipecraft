@@ -202,6 +202,7 @@ let term = null;
 let fitAddon = null;
 let ptyId = null;
 let offData = null;
+let offExit = null;
 
 export default {
   created() {
@@ -263,8 +264,12 @@ export default {
       try {
         ptyId = await pty.spawn({ cols: term.cols, rows: term.rows });
         offData = pty.onData(ptyId, (data) => term.write(data));
-        pty.onExit(ptyId, () => {
+        offExit = pty.onExit(ptyId, () => {
+          // The shell is gone: drop both listeners so they do not pile up.
           if (offData) offData();
+          if (offExit) offExit();
+          offData = null;
+          offExit = null;
           ptyId = null;
           term.write("\r\n[shell exited]\r\n");
         });
