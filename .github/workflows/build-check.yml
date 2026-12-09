@@ -1,0 +1,82 @@
+# Build the installers on all three operating systems without publishing anything.
+#
+# Start it by hand (Actions -> "Build check" -> Run workflow) or let it run on
+# pull requests that target 1.3.2. It never creates a GitHub release, pushes a
+# tag or uses signing/notarization secrets: electron-builder is called with
+# "--publish never", code signing is turned off and notarization is skipped.
+# The resulting installers are uploaded as workflow artifacts (Actions run page).
+
+name: Build check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches:
+      - "1.3.2"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+
+    env:
+      # Same Node major as the release workflow.
+      # Do not sign: there is no certificate in this workflow.
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      # macOS notarization hook (build/notarize.js) returns early.
+      SKIP_NOTARIZE: "true"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: yarn
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Build the app (Vite)
+        run: yarn vite build
+
+      - name: Package installers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: yarn electron-builder --config electron-builder.config.js --win --publish never
+
+      - name: Package installers (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: yarn electron-builder --config electron-builder.config.js --mac --publish never
+
+      - name: Package installers (Linux)
+        if: runner.os == 'Linux'
+        run: yarn electron-builder --config electron-builder.config.js --linux --publish never
+
+      - name: List output
+        shell: bash
+        run: ls -la electron-out
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ runner.os }}
+          path: |
+            electron-out/*.dmg
+            electron-out/*.zip
+            electron-out/*.exe
+            electron-out/*.AppImage
+            electron-out/*.blockmap
+            electron-out/*.yml
+          if-no-files-found: error
+          retention-days: 7
