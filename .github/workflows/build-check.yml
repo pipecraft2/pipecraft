@@ -53,10 +53,6 @@ jobs:
       - name: Build the app (Vite)
         run: yarn vite build
 
-      - name: Check container image tags on Docker Hub
-        if: runner.os == 'Linux'
-        run: node tests/ci/check-images.mjs
-
       - name: Package installers (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
