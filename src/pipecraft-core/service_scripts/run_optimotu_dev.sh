@@ -171,14 +171,3 @@ EOF
 printf "\nDONE "
 printf "Total time: $runtime sec.\n "
 echo "All operations completed."
-
-
-source /scripts/submodules/host_ownership.sh
-for entry in /optimotu_targets/sequences/*; do
-  base="$(basename "$entry")"
-  # Skip the nested mount of the same host dir (would recurse into 01_raw).
-  if [ "$base" = "01_raw" ]; then
-    continue
-  fi
-  chown_bind_to_host "$entry"
-done

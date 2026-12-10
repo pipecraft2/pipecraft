@@ -210,16 +210,16 @@
 </template>
 
 <script>
-import { exec, execFile } from "child_process";
 import fs from "fs";
-import os from "os";
+import hostInfo from "../utils/hostInfo";
 import { mapState, mapGetters } from "vuex";
-import { applyPodmanMachineResources, dockerDesktopWindowsExe, writeWslResourceConfig } from "../utils/containerRuntime";
+import { applyEngineResources } from "../utils/engineResources";
 import { getCacheRoot, listCacheEntries, removeCacheEntries } from "../utils/dbCache";
 import { shell } from "@/utils/electronBridge";
-const CPU = os.cpus().length;
-const MEM = Number((os.totalmem() / 1024 ** 3).toFixed(0));
 import Swal from "sweetalert2";
+
+const CPU = hostInfo.cpus;
+const MEM = Number((hostInfo.memBytes / 1024 ** 3).toFixed(0));
 
 const CACHE_STATUS = {
   ok: { label: "Ready", color: "teal accent-3", hint: "Up to date with the source file." },
@@ -266,11 +266,19 @@ export default {
         this.$store.commit("setMemTotal", value * 1024 ** 3);
       },
     },
+    // Slider limits: the host on Win/mac (the VM can grow), the engine on Linux.
+    processors() {
+      return (!this.showApplyRestart && this.$store.state.engineCapacity.NCPU) || CPU;
+    },
+    memory() {
+      const cap = this.$store.state.engineCapacity.MemTotal;
+      return !this.showApplyRestart && cap ? Number((cap / 1024 ** 3).toFixed(0)) : MEM;
+    },
     resourceEngine() {
       return this.selectedEngine;
     },
     showApplyRestart() {
-      return this.$store.state.OStype !== "Linux";
+      return hostInfo.platform !== "linux";
     },
     resourceHint() {
       if (!this.isDockerActive) return "Start an engine to change limits.";
@@ -313,8 +321,6 @@ export default {
   },
   data() {
     return {
-      processors: CPU,
-      memory: MEM,
       cacheEntries: [],
       selectedCacheEntries: [],
       cacheHeaders: [
@@ -439,279 +445,56 @@ export default {
       const checked = typeof value === "boolean" ? value : !this.useAsDefault;
       this.$store.dispatch("setDefaultRuntime", checked ? this.selectedEngine : "");
     },
-    handleApplyResources() {
-      // Win/mac: restart Docker Desktop or Podman machine so CPU/RAM take effect.
-      if (this.resourceEngine === "podman") {
-        this.restartPodmanMachine();
-        return;
-      }
-      if (this.$store.state.OStype === "Darwin") {
-        this.restartDockerMacOS();
-        return;
-      }
-      if (this.$store.state.OStype === "Windows_NT") {
-        this.restartDockerWin();
-      }
-    },
-    updateDockerSettings(memoryMiB, processors) {
-      // macOS Docker Desktop only. Windows WSL2 CPU/RAM are in ~/.wslconfig.
-      const settingsPath = this.dockerSettingsPath;
-      if (!settingsPath) {
-        console.error("Docker Desktop settings file was not found.");
-        return;
-      }
-      fs.readFile(settingsPath, "utf-8", (err, data) => {
-        if (err) {
-          console.error(`error reading file ${settingsPath}`);
-          return;
-        }
-        let settingsJSON = JSON.parse(data);
-        const cpuKeys = ["Cpus", "cpus", "CpuCount", "cpuCount"].filter((key) =>
-          Object.prototype.hasOwnProperty.call(settingsJSON, key)
-        );
-        const memKeys = ["MemoryMiB", "memoryMiB"].filter((key) =>
-          Object.prototype.hasOwnProperty.call(settingsJSON, key)
-        );
-        (cpuKeys.length ? cpuKeys : ["Cpus"]).forEach((key) => {
-          settingsJSON[key] = processors;
-        });
-        (memKeys.length ? memKeys : ["MemoryMiB"]).forEach((key) => {
-          settingsJSON[key] = memoryMiB;
-        });
-        const updatedSettings = JSON.stringify(settingsJSON, null, 2);
-        fs.writeFile(settingsPath, updatedSettings, "utf-8", (writeErr) => {
-          if (writeErr) {
-            console.error(`Error writing file ${settingsPath}`);
-            return;
-          }
-          console.log(
-            `Settings file updated: CPUs: ${processors}, RAM: ${memoryMiB}`
-          );
-        });
+    // Win/mac: write the VM's CPU/RAM and restart Docker Desktop or the Podman
+    // machine (utils/engineResources.js), then reconnect.
+    async handleApplyResources() {
+      const engine = this.resourceEngine;
+      const limits = `<strong>${this.memtotal}GB RAM, ${this.ncpu} CPUs</strong>`;
+      const wsl = hostInfo.platform === "win32";
+      const steps =
+        engine === "podman"
+          ? ["Stop the Podman machine", wsl ? `Set ${limits} in <code>~/.wslconfig</code> (WSL-wide) and shut down WSL` : `Apply ${limits}`, "Start the Podman machine again"]
+          : [wsl ? "Stop Docker Desktop and shut down all WSL distributions" : "Quit Docker Desktop", `Apply ${limits}`, "Start Docker Desktop again"];
+      const confirmation = await Swal.fire({
+        title: "Restart required",
+        html: `<div style="text-align: left"><ul>${steps.map((s) => `<li>${s}</li>`).join("")}</ul>
+          <p><strong>Running containers will be stopped.</strong></p></div>`,
+        icon: "warning",
+        showCancelButton: true,
+        confirmButtonText: "Continue",
+        confirmButtonColor: "#d33",
+        theme: "dark",
       });
-    },
-    async restartDockerWin() {
-      try {
-        // Step 0: Warning prompt
-        const confirmation = await Swal.fire({
-          title: 'Warning: Docker and WSL Restart Required',
-          html: `
-            <div style="text-align: left; margin: 15px 0;">
-              <p><strong>This operation will:</strong></p>
-              <ul style="margin: 10px 0; padding-left: 20px;">
-                <li>Stop all running Docker containers</li>
-                <li>Shut down all WSL distributions</li>
-                <li>Restart Docker Desktop</li>
-                <li>Apply new resource settings: <strong>${this.memtotal}GB RAM, ${this.ncpu} CPUs</strong></li>
-              </ul>
-              <p><strong>⚠️ Any unsaved work in WSL or Docker containers will be lost.</strong></p>
-            </div>
-          `,
-          icon: 'warning',
-          showCancelButton: true,
-          confirmButtonText: 'Continue',
-          cancelButtonText: 'Cancel',
-          confirmButtonColor: '#d33',
-          cancelButtonColor: '#3085d6',
-          theme: 'dark'
-        });
-
-        if (!confirmation.isConfirmed) {
-          return; // User cancelled
-        }
-
-        // WSL2 VM limits live in ~/.wslconfig, not Docker Desktop's JSON.
-        writeWslResourceConfig({
-          memoryGb: Math.max(1, Number(this.memtotal) || 1),
-          processors: Math.max(1, Number(this.ncpu) || 1),
-        });
-        
-        const progressDialog = Swal.fire({
-          title: 'Applying WSL Resource Changes',
-          html: 'Step 1/5: Stopping Docker Desktop...',
-          allowOutsideClick: false,
-          showConfirmButton: false,
-          theme: 'dark',
-          didOpen: () => Swal.showLoading()
-        });
-
-        // Step 1: Stop Docker Desktop processes (best-effort).
-        // Stop-Process still exits 1 when a name is missing or access is
-        // denied, even with -ErrorAction SilentlyContinue — do not abort.
-        await this.execPowerShellCommand(
-          "Get-Process | Where-Object { $_.ProcessName -match '^(Docker Desktop|com\\.docker\\.)' } | Stop-Process -Force -ErrorAction SilentlyContinue; exit 0",
-          { ignoreError: true }
-        );
-        
-        // Step 2: Shutdown WSL
-        progressDialog.update({ html: 'Step 2/5: Shutting down WSL...' });
-        await this.execPowerShellCommand('wsl --shutdown');
-        
-        // Step 3: Wait for complete shutdown (8 second rule with countdown)
-        for (let i = 8; i > 0; i--) {
-          progressDialog.update({ 
-            html: `Step 3/5: Waiting for WSL to stop completely...<br><strong style="font-size: 1.2em; color: #1DE9B6;">${i} seconds remaining</strong>` 
-          });
-          await this.sleep(1000);
-        }
-        
-        // Step 4: Start Docker Desktop (which will start WSL with new config)
-        progressDialog.update({ html: 'Step 4/5: Starting Docker Desktop...' });
-        const dockerExe = dockerDesktopWindowsExe();
-        if (!dockerExe) {
-          throw new Error(
-            "Docker Desktop was not found. Install Docker Desktop, then retry."
-          );
-        }
-        await this.execPowerShellCommand(`Start-Process '${dockerExe.replace(/'/g, "''")}'`);
-        
-        // Step 5: Wait for Docker to initialize
-        progressDialog.update({ html: 'Step 5/5: Waiting for Docker to initialize...' });
-        await this.sleep(5000);
-        
-        await progressDialog.close();
-        await Swal.fire({
-          title: 'Resources Updated Successfully',
-          text: `Docker Desktop restarted with ${this.memtotal}GB RAM, ${this.ncpu} CPUs`,
-          icon: 'success',
-          theme: 'dark',
-          timer: 4000
-        });
-        
-      } catch (error) {
-        await Swal.fire({
-          title: 'Update Failed',
-          text: error.message,
-          icon: 'error',
-          theme: 'dark'
-        });
+      if (!confirmation.isConfirmed) {
+        return;
       }
-    },
-    restartDockerMacOS() {
-      console.log("starting edit", Math.round(this.memory * 1024));
-      this.updateDockerSettings(Math.round(this.memtotal * 1024), this.ncpu);
-      const commands = [
-        "osascript -e 'quit app \"Docker\"'",
-        "pkill -f Docker",
-        "sleep 3 && open --background -a Docker",
-      ];
-
-      commands.forEach((command) => {
-        exec(command, (error, stdout, stderr) => {
-          if (error) {
-            console.error(`Error executing command: ${command}`, error);
-            return;
-          }
-          console.log(`Command executed: ${command}`);
-          console.log(`stdout: ${stdout}`);
-          console.log(`stderr: ${stderr}`);
-        });
+      Swal.fire({
+        title: "Applying resource changes",
+        html: "Restarting the container engine...",
+        allowOutsideClick: false,
+        showConfirmButton: false,
+        theme: "dark",
+        didOpen: () => Swal.showLoading(),
       });
-    },
-    restartDockerLinux() {
-      console.log("in development");
-    },
-    async restartPodmanMachine() {
-      const isWindows = this.$store.state.OStype === "Windows_NT";
       try {
-        const confirmation = await Swal.fire({
-          title: "Warning: Podman Machine Restart Required",
-          html: `
-            <div style="text-align: left; margin: 15px 0;">
-              <p><strong>This operation will:</strong></p>
-              <ul style="margin: 10px 0; padding-left: 20px;">
-                <li>Stop the Podman machine</li>
-                ${
-                  isWindows
-                    ? `<li>Update <code>~/.wslconfig</code> with <strong>${this.memtotal}GB RAM, ${this.ncpu} CPUs</strong> (WSL-wide; Podman on Windows cannot set per-machine CPU/RAM)</li>
-                <li>Shut down WSL so the new limits apply</li>`
-                    : `<li>Apply new resource settings: <strong>${this.memtotal}GB RAM, ${this.ncpu} CPUs</strong></li>`
-                }
-                <li>Start the Podman machine again</li>
-              </ul>
-              <p><strong>Any running containers will be stopped.</strong></p>
-            </div>
-          `,
-          icon: "warning",
-          showCancelButton: true,
-          confirmButtonText: "Continue",
-          cancelButtonText: "Cancel",
-          confirmButtonColor: "#d33",
-          cancelButtonColor: "#3085d6",
-          theme: "dark",
-        });
-
-        if (!confirmation.isConfirmed) {
-          return;
-        }
-
-        const progressDialog = Swal.fire({
-          title: "Applying Podman Resource Changes",
-          html: isWindows
-            ? "Updating .wslconfig and restarting WSL/Podman..."
-            : "Updating machine CPU and memory...",
-          allowOutsideClick: false,
-          showConfirmButton: false,
-          theme: "dark",
-          didOpen: () => Swal.showLoading(),
-        });
-
-        const result = await applyPodmanMachineResources({
-          cpus: this.ncpu,
+        const what = await applyEngineResources({
+          engine,
+          cpus: Number(this.ncpu) || 1,
           memoryMiB: Math.round(this.memtotal * 1024),
+          dockerSettingsPath: this.dockerSettingsPath,
         });
-
-        progressDialog.update({ html: "Waiting for Podman to come back online..." });
-        await this.sleep(3000);
-        await this.$store.dispatch("probeContainerRuntimes", { force: true });
-        await this.$store.dispatch("fetchDockerInfo");
-        await progressDialog.close();
-
-        const viaNote =
-          result.appliedVia === "wslconfig"
-            ? " (via ~/.wslconfig)"
-            : "";
+        // Starts Docker again (Podman is already started) and waits until it answers.
+        await this.$store.dispatch("activateEngine", { engine, start: true });
         await Swal.fire({
-          title: "Resources Updated Successfully",
-          text: `Podman machine ${result.machineName} restarted with ${this.memtotal}GB RAM, ${this.ncpu} CPUs${viaNote}`,
+          title: "Resources updated",
+          text: `${what} restarted with ${this.memtotal}GB RAM, ${this.ncpu} CPUs`,
           icon: "success",
           theme: "dark",
           timer: 4000,
         });
       } catch (error) {
-        await Swal.fire({
-          title: "Update Failed",
-          text: error.message || String(error),
-          icon: "error",
-          theme: "dark",
-        });
+        await Swal.fire({ title: "Update failed", text: error.message || String(error), icon: "error", theme: "dark" });
       }
-    },
-
-    // Helper method for sequential PowerShell execution.
-    // execFile avoids cmd.exe quote-stripping of nested -Command strings.
-    execPowerShellCommand(command, { ignoreError = false } = {}) {
-      return new Promise((resolve, reject) => {
-        execFile(
-          "powershell.exe",
-          ["-NoProfile", "-NonInteractive", "-Command", command],
-          (error, stdout, stderr) => {
-            if (error && !ignoreError) {
-              reject(new Error(`Command failed: ${command}\n${error.message}`));
-              return;
-            }
-            console.log(`Executed: ${command}`);
-            if (stdout) console.log(`Output: ${stdout}`);
-            if (error) console.warn(`Ignored PowerShell error: ${error.message}`);
-            resolve({ stdout, stderr });
-          }
-        );
-      });
-    },
-
-    // Helper for delays
-    sleep(ms) {
-      return new Promise(resolve => setTimeout(resolve, ms));
     },
   },
   components: {},

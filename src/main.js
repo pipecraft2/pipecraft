@@ -5,16 +5,15 @@ import router from "./router";
 import store from "./store";
 import './assets/swal.scss';
 import vuetify from "./plugins/vuetify";
-import os from 'os'
-import '@mdi/font/css/materialdesignicons.css';
-import Docker from "dockerode";
+import os from "os";
+import "@mdi/font/css/materialdesignicons.css";
 // Fresh dockerode client each access so Docker↔Podman switches take effect.
-import { getResolvedDockerodeOptions } from "./utils/containerRuntime";
+import { getDocker } from "./utils/containerRuntime";
 
-Object.defineProperty(Vue.prototype, '$docker', {
+Object.defineProperty(Vue.prototype, "$docker", {
   get() {
-    return new Docker(getResolvedDockerodeOptions());
-  }
+    return getDocker();
+  },
 });
 
 // The store reads the current route params (workflowName) in getters.

@@ -34,25 +34,19 @@
 
 <script>
 import path from 'path';
-import os from 'os';
 import fs from 'fs';
 import slash from 'slash';
 import Swal from 'sweetalert2';
-import { PassThrough } from 'stream';
 import JSONfn from 'json-fn';
 import { mapState, mapGetters } from "vuex";
 import { stringify } from "envfile";
 import cloneDeep from 'lodash/cloneDeep';
 import { getServiceScriptsPath, getWorkflowConfigPath, applyNextItsChimeraParams } from "../utils/scriptsPath";
-import { buildFileBinds, containerPathsByInput } from "../utils/fileMounts";
+import { bind, buildFileBinds, containerPathsByInput } from "../utils/fileMounts";
 import { prepareDbCacheBind } from "../utils/dbCache";
-import {
-  getContainerUser,
-  prepareBindMounts,
-  applyEngineHostConfig,
-  hostPathsFromBinds,
-  reclaimBindMountOwnership,
-} from "../utils/containerRuntime";
+import { createUserLock } from "../utils/containerUser";
+import { classifyRunEnd, stoppedError } from "../utils/containerLaunch";
+import { IMAGES } from "../utils/images";
 
 export default {
   name: "Run",
@@ -64,6 +58,7 @@ export default {
     isButtonDisabled() {
       return this.isDockerStopped ||
              this.isNoFilesSelected ||
+             this.workflowInProgress ||
              this.isWorkflowNotReady;
     },
 
@@ -73,6 +68,11 @@ export default {
 
     isDockerStopped() {
       return !this.isDockerActive;
+    },
+
+    // A run (or its Stop) has not fully unwound yet, e.g. still pulling.
+    workflowInProgress() {
+      return this.$store.state.workflowRunCount > 0;
     },
 
     isNoFilesSelected() {
@@ -117,34 +117,7 @@ export default {
       };
     }
   },
-  data() {
-    return {
-      userId: null,
-      groupId: null
-    };
-  },
-  created() {
-    this.initUserAndGroupId();
-  },
   methods: {
-    initUserAndGroupId() {
-      if (os.platform() === 'win32') {
-        console.log('Windows system detected, using default user/group IDs');
-        this.userId = 1000;
-        this.groupId = 1000;
-        return;
-      }
-      try {
-        const { execSync } = require('child_process');
-        this.userId = parseInt(execSync('id -u').toString().trim());
-        this.groupId = parseInt(execSync('id -g').toString().trim());
-        console.log(`User ID: ${this.userId}, Group ID: ${this.groupId}`);
-      } catch (error) {
-        console.warn('Could not get user/group ID, using default');
-        this.userId = 1000;
-        this.groupId = 1000;
-      }
-    },
     async confirmRun(name) {
       return Swal.fire({
         title: `Run ${name.replace(/_/g, " ")}?`,
@@ -160,6 +133,9 @@ export default {
     },
 
     handleStartClick() {
+      if (this.workflowInProgress) {
+        return;
+      }
       const { workflowName } = this.$route.params;
 
       if (!workflowName) {
@@ -199,122 +175,6 @@ export default {
     },
 
     /**
-     * One dockerode path for every workflow and every step.
-     * Removes the container when it exits. Does not reset workingDir.
-     */
-    async runContainer(spec) {
-      const {
-        imageName,
-        containerName,
-        command,
-        env = [],
-        binds,
-        workingDir,
-        log,
-        sanitizeChunk,
-        runAsRoot = false,
-      } = spec;
-
-      await this.$store.dispatch("imageCheck", imageName);
-      await this.$store.dispatch("clearContainerConflicts", containerName);
-
-      const memory = this.$store.state.dockerInfo.MemTotal;
-      const nanoCpus = Math.round(Number(this.$store.state.dockerInfo.NCPU) * 1e9);
-      const createConfig = {
-        Image: imageName,
-        name: containerName,
-        Cmd: command,
-        Tty: false,
-        AttachStdout: true,
-        AttachStderr: true,
-        Platform: "linux/amd64",
-        Env: [
-          `HOST_UID=${this.userId}`,
-          `HOST_GID=${this.groupId}`,
-          `fileFormat=${this.$store.state.data.fileFormat}`,
-          `readType=${this.$store.state.data.readType}`,
-          ...env,
-        ],
-        HostConfig: applyEngineHostConfig({
-          Binds: prepareBindMounts(binds),
-          Memory: memory,
-          NanoCpus: nanoCpus,
-        }),
-        // OptimOTU (and similar) need root inside the image FS; scripts chown
-        // bind mounts back to HOST_UID. Podman is always 0:0 via getContainerUser.
-        User: getContainerUser(this.userId, this.groupId, { asRoot: runAsRoot }),
-      };
-      if (workingDir) {
-        createConfig.WorkingDir = workingDir;
-      }
-
-      let container = null;
-      try {
-        container = await this.$docker.createContainer(createConfig);
-
-        const attachStream = await container.attach({
-          stream: true,
-          stdout: true,
-          stderr: true,
-        });
-        const stdoutStream = new PassThrough();
-        const stderrStream = new PassThrough();
-        container.modem.demuxStream(attachStream, stdoutStream, stderrStream);
-        const endStreams = () => {
-          try { stdoutStream.end(); } catch (err) { console.debug("stdoutStream.end failed:", err && err.message); }
-          try { stderrStream.end(); } catch (err) { console.debug("stderrStream.end failed:", err && err.message); }
-        };
-        attachStream.on("end", endStreams);
-        attachStream.on("close", endStreams);
-
-        const logPromise = this.handleDemuxedStreams(
-          stdoutStream,
-          stderrStream,
-          log,
-          sanitizeChunk
-        );
-
-        await container.start();
-        const data = await container.wait();
-        endStreams();
-
-        let stdout = "";
-        let stderr = "";
-        try {
-          const res = await this.waitWithTimeout(logPromise, 2000);
-          stdout = res.stdout || "";
-          stderr = res.stderr || "";
-        } catch (err) {
-          console.debug("log drain timeout or error:", err && err.message);
-        }
-
-        return {
-          StatusCode: data.StatusCode,
-          stdout,
-          stderr,
-        };
-      } finally {
-        if (container) {
-          try {
-            await container.remove({ v: true, force: true });
-          } catch (err) {
-            const msg = err && err.message ? err.message : "";
-            if (!(msg.includes("HTTP code 404") || msg.includes("HTTP code 409"))) {
-              console.warn("Non-fatal remove error:", err);
-            }
-          }
-        }
-        // Rootless Podman: if the process ran as a non-0 UID, bind mounts land
-        // in the subordinate range (lock icon). Reclaim as the host user.
-        try {
-          await reclaimBindMountOwnership(hostPathsFromBinds(binds));
-        } catch (err) {
-          console.warn("Ownership reclaim failed:", err && err.message);
-        }
-      }
-    },
-
-    /**
      * Shared orchestrator. Premade pipelines pass many steps; OptimOTU,
      * NextITS, FunBarONT, and Quick tools pass one.
      */
@@ -322,6 +182,19 @@ export default {
       let log = null;
       let started = false;
       const startTime = Date.now();
+      // Counted from the confirmation dialog on, so a second click on Start
+      // cannot open a second run (or reset this one's stop flag) meanwhile.
+      if (this.workflowInProgress) {
+        return;
+      }
+      this.$store.commit("addWorkflowRun");
+      let runEnded = false;
+      const endRun = () => {
+        if (!runEnded) {
+          runEnded = true;
+          this.$store.commit("removeWorkflowRun");
+        }
+      };
 
       try {
         const confirmed = await this.confirmRun(name);
@@ -329,6 +202,10 @@ export default {
           return;
         }
         started = true;
+        this.$store.commit("setStopRequested", false);
+
+        // Every container of this run uses the same user, resolved once.
+        const userLock = createUserLock(() => this.$store.dispatch("resolveContainerUser"));
 
         this.$store.commit("addWorkingDir", "/input");
         this.autoSaveConfig();
@@ -372,22 +249,34 @@ export default {
           const spec = typeof step.buildSpec === "function"
             ? await step.buildSpec()
             : step;
-          const containerName = spec.containerName;
-          this.$store.state.runInfo.active = true;
-          this.$store.state.runInfo.containerID = containerName;
-          this.updateRunInfo(i, steps.length, containerName, name);
+          this.updateRunInfo(i, steps.length, spec.containerName, name);
 
-          const runResult = await this.runContainer({
+          const runResult = await this.$store.dispatch("runContainer", {
             ...spec,
+            userLock,
             log,
             sanitizeChunk: spec.sanitizeChunk || step.sanitizeChunk,
           });
 
-          if (runResult.StatusCode === 0) {
+          const outcome = classifyRunEnd({
+            stopRequested: this.$store.state.stopRequested,
+            statusCode: runResult.StatusCode,
+          });
+          if (outcome === "stopped") {
+            await this.handleDockerError(stoppedError(), log);
+            return;
+          }
+          if (outcome === "success") {
             if (typeof step.afterStep === "function") {
               await step.afterStep(runResult);
             }
-            this.$store.commit("resetRunInfo");
+            if (i < steps.length - 1) {
+              // Between steps keep the Stop button: the next step may spend
+              // time pulling its image. finishRun resets it at the end.
+              this.$store.commit("setRunContainerID", null);
+            } else {
+              this.$store.commit("resetRunInfo");
+            }
             continue;
           }
 
@@ -412,6 +301,7 @@ export default {
         if (started) {
           this.finishRun(log, startTime);
         }
+        endRun();
       }
     },
 
@@ -421,6 +311,7 @@ export default {
       }
       this.$store.commit("addWorkingDir", "/input");
       this.$store.commit("resetRunInfo");
+      this.$store.commit("setStopRequested", false);
       if (startTime) {
         console.log(`Total execution time: ${this.toMinsAndSecs(Date.now() - startTime)}`);
       }
@@ -434,19 +325,15 @@ export default {
           serviceName: step.serviceName,
           parseLog: true,
           afterStep: (runResult) => this.applyStepLog(runResult.stdout),
-          buildSpec: async () => {
-            const dockerProps = await this.getDockerProps(step, workflowName);
+          buildSpec: () => {
             let scriptName = step.scriptName;
             if (typeof scriptName === "object") {
               scriptName = scriptName[this.$store.state.data.dada2mode];
             }
             return {
               imageName: step.imageName,
-              containerName: dockerProps.name,
               command: ["bash", "-c", `bash /scripts/${scriptName}`],
-              env: dockerProps.Env,
-              binds: dockerProps.HostConfig.Binds,
-              workingDir: dockerProps.WorkingDir,
+              ...this.getDockerProps(step, workflowName),
             };
           },
         }));
@@ -457,17 +344,11 @@ export default {
         const selectedStep = this.findSelectedService(i);
         return {
           serviceName: selectedStep.serviceName,
-          buildSpec: async () => {
-            const dockerProps = await this.getDockerProps(selectedStep);
-            return {
-              imageName: selectedStep.imageName,
-              containerName: dockerProps.name,
-              command: ["bash", "-c", `bash /scripts/${selectedStep.scriptName}`],
-              env: dockerProps.Env,
-              binds: dockerProps.HostConfig.Binds,
-              workingDir: dockerProps.WorkingDir,
-            };
-          },
+          buildSpec: () => ({
+            imageName: selectedStep.imageName,
+            command: ["bash", "-c", `bash /scripts/${selectedStep.scriptName}`],
+            ...this.getDockerProps(selectedStep),
+          }),
         };
       });
     },
@@ -480,11 +361,9 @@ export default {
             await this.$store.dispatch("generateOptimOTUYamlConfig");
           },
           buildSpec: () => ({
-            imageName: "pipecraft/optimotu:5.1",
+            imageName: IMAGES.optimotu,
             containerName: "optimotu",
             command: ["bash", "/scripts/run_optimotu_dev.sh"],
-            // Docker: write into root-owned /optimotu_targets; script chowns sequences.
-            runAsRoot: true,
             env: [
               "R_ENABLE_JIT=0",
               "R_COMPILE_PKGS=0",
@@ -493,8 +372,6 @@ export default {
               "LANG=C.UTF-8",
               "LC_ALL=C.UTF-8",
               "LC_CTYPE=C.UTF-8",
-              `HOST_OS=${this.$store.state.systemSpecs.os}`,
-              `HOST_ARCH=${this.$store.state.systemSpecs.architecture}`,
               `rawFilesDir=${path.basename(this.$store.state.inputDir)}`,
               "R_CLI_NUM_COLORS=0",
               "R_CLI_NO_COLORS=true",
@@ -515,12 +392,10 @@ export default {
             await this.$store.dispatch("generateFunBarONTConfig");
           },
           buildSpec: () => ({
-            imageName: "pipecraft/funbaront:1-pc1.2.0",
+            imageName: IMAGES.funbaront,
             containerName: "funbaront",
             command: ["/bin/bash", "-c", "bash /scripts/submodules/FunBarONT_Pipeline.sh"],
             env: [
-              `HOST_OS=${this.$store.state.systemSpecs.os}`,
-              `HOST_ARCH=${this.$store.state.systemSpecs.architecture}`,
               `rawFilesDir=${path.basename(this.$store.state.inputDir)}`,
             ],
             binds: this.getFunBarONTBinds(),
@@ -535,9 +410,6 @@ export default {
           serviceName: "Step_1",
           errorFromLogs: true,
           sanitizeChunk: (chunk) => this.sanitizeNextITSLog(chunk),
-          beforeStart: async () => {
-            await this.$store.dispatch("clearContainerConflicts", "Step_2");
-          },
           buildSpec: () => {
             const step = cloneDeep(this.$store.state.NextITS[0]);
             step.scriptName = "NextITS_Pipeline.sh";
@@ -545,45 +417,23 @@ export default {
             step.extraInputs = step.extraInputs.concat(
               this.$store.state.NextITS[1].extraInputs
             );
-            const props = this.createParamsFile(step);
             return {
-              imageName: "pipecraft/nextits:1.1.0-pc1.2.0",
-              containerName: "Step_1",
+              imageName: IMAGES.nextits,
               command: ["bash", "-c", "bash /scripts/NextITS_Pipeline.sh"],
-              env: props.Env,
-              binds: props.HostConfig.Binds,
-              workingDir: props.WorkingDir,
+              ...this.createParamsFile(step),
             };
           },
         },
       ];
     },
 
-    async getDockerProps(step, workflowName) {
-      const Hostname = step.serviceName.replaceAll(" ", "_");
-      const WorkingDir = this.$store.state.workingDir;
-      const envVariables = this.createCustomVariableObj(
-        step,
-        workflowName || this.$route.params.workflowName
-      );
-      const Binds = this.getBinds_c(step, this.$store.state.inputDir);
+    // Step env, binds and working dir; engine settings are added at launch.
+    getDockerProps(step, workflowName) {
       return {
-        Tty: false,
-        WorkingDir: WorkingDir,
-        User: getContainerUser(this.userId, this.groupId),
-        name: Hostname,
-        platform: "linux/amd64",
-        Volumes: {},
-        HostConfig: applyEngineHostConfig({
-          Binds: Binds,
-          Memory: this.$store.state.dockerInfo.MemTotal,
-          NanoCpus: Math.round(Number(this.$store.state.dockerInfo.NCPU) * 1e9)
-        }),
-        Env: [
-          `HOST_UID=${this.userId}`,
-          `HOST_GID=${this.groupId}`,
-          ...envVariables
-        ],
+        containerName: step.serviceName.replaceAll(" ", "_"),
+        workingDir: this.$store.state.workingDir,
+        env: this.createCustomVariableObj(step, workflowName || this.$route.params.workflowName),
+        binds: this.getBinds_c(step, this.$store.state.inputDir),
       };
     },
 
@@ -687,12 +537,9 @@ export default {
         }
         envVariables.push(stringify(varObj).replace(/(\r\n|\n|\r)/gm, ""));
       });
+      // cores, memoryBytes, fileFormat, readType: base env (store runContainer).
       let dataInfo = {
-        cores: this.$store.state.dockerInfo.NCPU,
-        memoryBytes: this.$store.state.dockerInfo.MemTotal,
         workingDir: this.$store.state.workingDir,
-        fileFormat: this.$store.state.data.fileFormat,
-        readType: this.$store.state.data.readType,
         debugger: this.$store.state.data.debugger,
         dada2mode: this.$store.state.data.dada2mode,
         pipeline: this.$store.state.data.pipeline,
@@ -716,7 +563,7 @@ export default {
       const inputs = element.Inputs.concat(element.extraInputs);
       const isHidden = this.$store.getters.check_depends_on;
       const binds = [
-        `${scriptsPath}:/scripts`,
+        `${scriptsPath}:/scripts:ro`,
         `${Input}:/input`,
         ...buildFileBinds(inputs, isHidden, element.scriptName),
       ];
@@ -731,7 +578,7 @@ export default {
       const runsDir = this.$store.state.inputDir;
       let binds = [
         `${slash(getWorkflowConfigPath("pipeline_options.yaml"))}:/workflow_configs/pipeline_options.yaml:ro`,
-        `${scriptsPath}:/scripts`,
+        `${scriptsPath}:/scripts:ro`,
         `${runsDir}:/optimotu_targets/sequences`,
         `${runsDir}:/optimotu_targets/sequences/01_raw:rw`,
       ];
@@ -743,13 +590,13 @@ export default {
             const correctedPath = path.dirname(slash(input.value));
 
             if (input.name === "custom_sample_table") {
-              binds.push(`${correctedPath}:/optimotu_targets/custom_sample_tables`);
+              binds.push(bind(correctedPath, "/optimotu_targets/custom_sample_tables", { mustExist: true }));
             }
             else if (input.name === "positive_control") {
-              binds.push(`${correctedPath}:/optimotu_targets/positive_control`);
+              binds.push(bind(correctedPath, "/optimotu_targets/positive_control", { mustExist: true }));
             }
             else if (input.name === "spike_in") {
-              binds.push(`${correctedPath}:/optimotu_targets/spike_in`);
+              binds.push(bind(correctedPath, "/optimotu_targets/spike_in", { mustExist: true }));
             }
           }
           if (input.name === "cluster_thresholds" &&
@@ -803,7 +650,7 @@ export default {
       return [
         `${workDir}:/Input:rw`,
         `${workDir}:/sequences:rw`,
-        `${slash(databaseFile)}:/database/database.fasta:ro`,
+        bind(slash(databaseFile), "/database/database.fasta", { ro: true, mustExist: true }),
         `${configPath}:/workflow_configs/FunBarONTConfig.json:ro`,
         `${scriptDir}:/scripts:ro`
       ];
@@ -838,32 +685,14 @@ export default {
       );
     },
     createParamsFile(step) {
-      let Hostname = step.serviceName.replaceAll(" ", "_");
-      let WorkingDir = "/";
-      let envVariables = this.createCustomVariableObj(step);
-      let Binds = this.getBinds_c(step, this.$store.state.inputDir);
-      Binds.unshift(
+      const env = this.createCustomVariableObj(step);
+      const binds = this.getBinds_c(step, this.$store.state.inputDir).map((b) =>
+        b.replace(/:\/input(:|$)/, ":/Input$1")
+      );
+      binds.unshift(
         `${slash(getWorkflowConfigPath("NextFlowConfig.json"))}:/workflow_configs/NextFlowConfig.json:ro`
       );
-      Binds = prepareBindMounts(Binds.map(b => b.replace(/:\/input(:|$)/, ':/Input$1')));
-      return {
-        Tty: false,
-        WorkingDir: WorkingDir,
-        name: Hostname,
-        platform: "linux/amd64",
-        User: getContainerUser(this.userId, this.groupId),
-        Volumes: {},
-        HostConfig: applyEngineHostConfig({
-          Binds: Binds,
-          Memory: this.$store.state.dockerInfo.MemTotal,
-          NanoCpus: Math.round(Number(this.$store.state.dockerInfo.NCPU) * 1e9)
-        }),
-        Env: [
-          `HOST_UID=${this.userId}`,
-          `HOST_GID=${this.groupId}`,
-          ...envVariables
-        ],
-      };
+      return { containerName: step.serviceName.replaceAll(" ", "_"), workingDir: "/", env, binds };
     },
     sanitizeNextITSLog(chunk) {
       const escChar = String.fromCharCode(27);
@@ -890,41 +719,6 @@ export default {
           .replace(/\r/g, "")
       );
     },
-    handleDemuxedStreams(stdoutStream, stderrStream, log, sanitizeChunk) {
-      return new Promise((resolve) => {
-        let stdout = '';
-        let stderr = '';
-        const clean = (text) => (sanitizeChunk ? sanitizeChunk(text) : text);
-
-        const onStdout = (data) => {
-          const text = clean(data.toString());
-          console.log(text);
-          stdout += text;
-          if (log) log.write(text);
-        };
-        const onStderr = (data) => {
-          const text = clean(data.toString());
-          console.log(text);
-          stderr += text;
-          if (log) log.write(text);
-        };
-
-        stdoutStream.on('data', onStdout);
-        stderrStream.on('data', onStderr);
-
-        let endedStdout = false;
-        let endedStderr = false;
-        const tryResolve = () => {
-          if (endedStdout && endedStderr) {
-            resolve({ stdout, stderr });
-          }
-        };
-
-        stdoutStream.on('end', () => { endedStdout = true; tryResolve(); });
-        stderrStream.on('end', () => { endedStderr = true; tryResolve(); });
-      });
-    },
-
     extractPipelineError(stdout = '', stderr = '') {
       const combined = `${stdout || ''}\n${stderr || ''}`;
       const cleaned = combined
@@ -937,22 +731,14 @@ export default {
       return focused || 'Unknown error';
     },
 
-    waitWithTimeout(promise, ms) {
-      return new Promise((resolve, reject) => {
-        const t = setTimeout(() => reject(new Error('timeout')), ms);
-        promise.then((v) => { clearTimeout(t); resolve(v); })
-               .catch((e) => { clearTimeout(t); reject(e); });
-      });
-    },
-
     async handleDockerError(error, log) {
       const statusCode = error?.StatusCode ?? null;
-      const message = error?.message || '';
 
+      // A user-requested stop is "stopped" whatever the exit code; see
+      // classifyRunEnd. Exit codes alone no longer decide it.
       const isGracefulStop =
-        statusCode === 137 ||
-        message.includes('HTTP code 404') ||
-        message.includes('HTTP code 409');
+        classifyRunEnd({ stopRequested: this.$store.state.stopRequested, statusCode, error }) === "stopped" ||
+        error?.stopped === true;
 
       const toReadable = (err) => {
         if (!err) return 'Unknown error';
@@ -961,7 +747,10 @@ export default {
         try { return JSON.stringify(err); } catch (_) { return String(err); }
       };
 
-      const readable = toReadable(error);
+      let readable = toReadable(error);
+      if (!isGracefulStop && statusCode === 137) {
+        readable = `The container was killed (exit code 137), often because it ran out of memory.\n\n${readable}`;
+      }
 
       if (isGracefulStop) {
         console.info('Docker stop detected:', readable);

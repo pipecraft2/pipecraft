@@ -106,9 +106,11 @@
             border: thin #e57373 solid;
             color: red;
           "
+          :disabled="$store.state.stopRequested"
+          :loading="$store.state.stopRequested"
           @click="stopWorkflow"
         >
-          Stop
+          {{ $store.state.stopRequested ? "Stopping…" : "Stop" }}
         </v-btn>
       </v-list-item-content>
       <v-list-item-content v-else>
@@ -127,6 +129,7 @@ import { dialog } from "@/utils/electronBridge";
 
 import Run from "./Run";
 import SelectedRoutes from "./SelectedRoutes";
+import { stopAndRemoveContainer } from "../utils/containerLaunch";
 
 
 export default {
@@ -158,11 +161,24 @@ export default {
       this.$store.state.selectedSteps = [];
     },
     async stopWorkflow() {
-      var container = this.$docker.getContainer(
-        this.$store.state.runInfo.containerID
-      );
-      container.remove({ v: true, force: true });
-      this.$store.commit("resetRunInfo");
+      if (this.$store.state.stopRequested) {
+        return;
+      }
+      // The run loop sees this flag: whatever exit follows is "stopped" and no
+      // further steps start. Cleared when the run finishes.
+      this.$store.commit("setStopRequested", true);
+      const containerID = this.$store.state.runInfo.containerID;
+      if (!containerID) {
+        return; // between steps: nothing to stop, the run loop ends the run
+      }
+      const container = this.$docker.getContainer(containerID);
+      // SIGTERM is forwarded by the container's init; SIGKILL follows after
+      // the timeout; then remove. The run's own wait() returns and its cleanup
+      // handles an already-removed container. runInfo and stopRequested are
+      // left for the run's finishRun: if the container is not created yet
+      // (image pull, probe), the Stop button stays "Stopping…" until the run
+      // has unwound, so Start cannot appear and start a second run.
+      await stopAndRemoveContainer(container);
     },
     folderSelect() {
       Swal.mixin({

@@ -75,7 +75,7 @@
       "dockerfile": "image_development/Dockerfile_optimOTU",
       "context": ".",
       "image": "pipecraft/optimotu",
-      "tags": ["5.1"]
+      "tags": ["5.1.1"]
     },
     {
       "name": "reorient",

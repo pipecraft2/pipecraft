@@ -1,4 +1,10 @@
 FROM ubuntu:24.04
+# Containers run as the user PipeCraft measured for the engine (often the host
+# UID, not root), and OptimOTU writes into /optimotu_targets (_targets/,
+# output/, pipeline_options.yaml, _targets.yaml, logs). Every RUN that adds files
+# there ends with the same two `find ... chmod` calls, which only touch entries that are
+# not yet world-writable, i.e. the ones created in that same layer. A separate
+# final `chmod -R` layer would copy the whole tree into a new layer instead.
 ENV LANG=C.UTF-8
 ENV LC_ALL=C.UTF-8
 ENV CONDA_DIR=/opt/conda
@@ -7,7 +13,9 @@ RUN apt-get update && \
     apt-get install -y wget git zip unzip build-essential zlib1g-dev && \
     wget -O /tmp/optimotu_targets.zip https://github.com/brendanf/optimotu_targets/archive/refs/tags/v5.1.0.zip && \
     unzip /tmp/optimotu_targets.zip -d /tmp && \
-    mv /tmp/optimotu_targets-5.1.0 /optimotu_targets
+    mv /tmp/optimotu_targets-5.1.0 /optimotu_targets && \
+    find /optimotu_targets -type d ! -perm -0777 -exec chmod a+rwx {} + && \
+    find /optimotu_targets -type f ! -perm -0666 -exec chmod a+rw {} +
 # Download protax assets instead of copying from build context
 RUN cd /optimotu_targets && \
     rm -rf /optimotu_targets/protaxFungi && \
@@ -16,7 +24,9 @@ RUN cd /optimotu_targets && \
     rm /optimotu_targets/protaxFungi.zip && \
     wget -O /optimotu_targets/protaxAnimal.zip https://nextcloud.jyu.fi/index.php/s/74p3zTjRjLX76fb/download && \
     unzip /optimotu_targets/protaxAnimal.zip -d /optimotu_targets && \
-    rm /optimotu_targets/protaxAnimal.zip
+    rm /optimotu_targets/protaxAnimal.zip && \
+    find /optimotu_targets -type d ! -perm -0777 -exec chmod a+rwx {} + && \
+    find /optimotu_targets -type f ! -perm -0666 -exec chmod a+rw {} +
 COPY image_development/OptimOTU_v5.yaml /
 
 RUN sed -i 's|BASEDIR=$(pwd)|BASEDIR="/optimotu_targets"|g' /optimotu_targets/scripts/runprotax && \
@@ -67,4 +77,6 @@ RUN sed -i 's|BASEDIR=$(pwd)|BASEDIR="/optimotu_targets"|g' /optimotu_targets/sc
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* && \
     gzip protaxAnimal/refs.aln && \
-    mv protaxAnimal/refs.aln.gz protaxAnimal/refs.aln
+    mv protaxAnimal/refs.aln.gz protaxAnimal/refs.aln && \
+    find /optimotu_targets -type d ! -perm -0777 -exec chmod a+rwx {} + && \
+    find /optimotu_targets -type f ! -perm -0666 -exec chmod a+rw {} +
