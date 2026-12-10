@@ -306,7 +306,7 @@
 </template>
 
 <script>
-const { shell } = require("electron");
+import { shell } from "@/utils/electronBridge";
 import InputNumeric from "../components/InputNumeric.vue";
 import InputLink from "../components/InputLink.vue";
 import InputBool from "../components/InputBool.vue";
@@ -363,14 +363,6 @@ export default {
         name: this.$route.params.workflowName,
       });
     },
-  },
-  watch: {
-    '$store.state.pullProgress': function(newVal) {
-      console.log('Progress changed to:', newVal);
-    },
-    '$store.state.pullStatus': function(newVal) {
-      console.log('Status changed to:', newVal);
-    }
   },
 };
 </script>

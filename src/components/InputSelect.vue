@@ -59,8 +59,8 @@
 </template>
 
 <script>
-const slash = require("slash");
-const { dialog } = require("@electron/remote");
+import slash from "slash";
+import { dialog } from "@/utils/electronBridge";
 export default {
   computed: {
     input() {

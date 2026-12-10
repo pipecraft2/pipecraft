@@ -5,12 +5,14 @@
  * This module finds the right socket/pipe, remembers the choice, and
  * fixes Windows Podman bind mounts before a container starts.
  */
-const { execFile, execFileSync, spawn } = require("child_process");
-const fs = require("fs");
-const net = require("net");
-const os = require("os");
-const path = require("path");
-const { promisify } = require("util");
+import { execFile, execFileSync, spawn } from "child_process";
+import fs from "fs";
+import net from "net";
+import os from "os";
+import path from "path";
+import { promisify } from "util";
+import Docker from "dockerode";
+import hostInfo from "./hostInfo";
 
 const execFileAsync = promisify(execFile);
 
@@ -117,11 +119,18 @@ async function pingRuntime(candidate, timeout = 5000) {
   if (!candidate?.options) {
     return null;
   }
-  const Docker = require("dockerode");
-  const docker = new Docker({ ...candidate.options, timeout });
-  const version = await docker.version();
+  const docker = getDocker(candidate, { timeout });
+  const [version, info] = await Promise.all([docker.version(), docker.info().catch(() => null)]);
   const engine = identifyEngineFromVersion(version) || candidate.engine;
-  return { ...candidate, engine };
+  const securityOptions = Array.isArray(info?.SecurityOptions) ? info.SecurityOptions : [];
+  return {
+    ...candidate,
+    engine,
+    version: version?.Version || "",
+    securityOptions,
+    // The engine says whether it is rootless; the socket path is only a guess.
+    rootless: securityOptions.length ? securityOptions.some((o) => o.includes("name=rootless")) : candidate.rootless,
+  };
 }
 
 // Polls until the engine answers. Pings the known address and re-detects only
@@ -162,6 +171,7 @@ function extraBinDirs() {
   if (process.platform === "win32") {
     return [
       path.join(programFiles, "Docker", "Docker", "resources", "bin"),
+      path.join(localAppData, "Programs", "DockerDesktop", "resources", "bin"),
       path.join(programFiles, "RedHat", "Podman"),
       path.join(programFiles, "Podman"),
       path.join(localAppData, "Programs", "Podman"),
@@ -283,26 +293,8 @@ function parseHostToOptions(dockerHost) {
     return { socketPath: `\\\\.\\pipe\\${pipeName}` };
   }
 
-  if (dockerHost.startsWith("tcp://") || dockerHost.startsWith("http://")) {
-    const endpoint = new URL(dockerHost);
-    return {
-      host: endpoint.hostname,
-      port: Number(endpoint.port || 2375),
-      protocol: "http",
-    };
-  }
-
-  if (dockerHost.startsWith("https://")) {
-    const endpoint = new URL(dockerHost);
-    return {
-      host: endpoint.hostname,
-      port: Number(endpoint.port || 2376),
-      protocol: "https",
-    };
-  }
-
-  if (dockerHost.startsWith("ssh://")) {
-    throw new Error("SSH container endpoints are not supported. Use a local socket or named pipe.");
+  if (/^(tcp|http|https|ssh):\/\//.test(dockerHost)) {
+    return remoteOptions(dockerHost);
   }
 
   if (dockerHost.startsWith("\\\\.\\pipe\\") || dockerHost.startsWith("//./pipe/")) {
@@ -316,6 +308,18 @@ function parseHostToOptions(dockerHost) {
   throw new Error(`Unsupported container endpoint: ${dockerHost}`);
 }
 
+// Remote engine (tcp/http/https, or ssh for Docker: docker-modem runs
+// `docker system dial-stdio` on the host).
+function remoteOptions(dockerHost) {
+  const { protocol, hostname: host, port, username } = new URL(dockerHost);
+  if (protocol === "ssh:") {
+    const sshOptions = { agent: process.env.SSH_AUTH_SOCK };
+    return { protocol: "ssh", host, port: Number(port || 22), username: username || undefined, sshOptions };
+  }
+  const https = protocol === "https:";
+  return { protocol: https ? "https" : "http", host, port: Number(port || (https ? 2376 : 2375)) };
+}
+
 function pathLooksUsable(candidate) {
   if (!candidate) {
     return false;
@@ -327,19 +331,8 @@ function pathLooksUsable(candidate) {
   }
 }
 
-function currentUid() {
-  try {
-    if (typeof process.getuid === "function") {
-      return process.getuid();
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 function isRootUser() {
-  return currentUid() === 0;
+  return hostInfo.uid === 0;
 }
 
 // Rootless Podman socket for the current Linux user (not /run/podman/...).
@@ -348,9 +341,8 @@ function defaultRootlessPodmanSocket() {
   if (xdg) {
     return path.join(xdg, "podman", "podman.sock");
   }
-  const uid = currentUid();
-  if (uid != null) {
-    return path.join("/run/user", String(uid), "podman", "podman.sock");
+  if (hostInfo.uid != null) {
+    return path.join("/run/user", String(hostInfo.uid), "podman", "podman.sock");
   }
   return null;
 }
@@ -491,6 +483,13 @@ function dockerSocketCandidates(preferredSocketPath) {
 
   candidates.push("/var/run/docker.sock");
   candidates.push("/run/docker.sock");
+  // Rootless Docker.
+  if (process.env.XDG_RUNTIME_DIR) {
+    candidates.push(path.join(process.env.XDG_RUNTIME_DIR, "docker.sock"));
+  }
+  if (hostInfo.uid != null) {
+    candidates.push(path.join("/run/user", String(hostInfo.uid), "docker.sock"));
+  }
   candidates.push(path.join(home, ".docker", "run", "docker.sock"));
   candidates.push(path.join(home, ".docker", "desktop", "docker.sock"));
   candidates.push(path.join(home, ".colima", "default", "docker.sock"));
@@ -519,11 +518,8 @@ function podmanSocketCandidates(preferredSocketPath) {
     candidates.push(rootlessSocket);
   }
 
-  // Rootful socket is not the default for a normal user session.
-  if (isRootUser()) {
-    candidates.push(defaultRootfulPodmanSocket());
-    candidates.push("/var/run/podman/podman.sock");
-  }
+  // Rootful socket after the rootless one (usable as root or via group rights).
+  candidates.push(defaultRootfulPodmanSocket());
 
   candidates.push(path.join(home, ".local", "share", "containers", "podman", "machine", "podman.sock"));
   candidates.push(path.join(home, ".config", "containers", "podman", "machine", "podman.sock"));
@@ -645,7 +641,10 @@ function remoteSocketFromInfo(info) {
 function resolvePodmanOptionsFromCli(podmanBin) {
   const info = readPodmanInfo(podmanBin);
   const remote = remoteSocketFromInfo(info);
-  const rootless = isRootlessFromPodmanInfo(info) || !isRootUser();
+  // `rootless` only picks the default socket path and the "(rootless)" label;
+  // the container user is measured separately (utils/containerUser.js).
+  // Trust `podman info` when we have it; guess from our own UID otherwise.
+  const rootless = info ? isRootlessFromPodmanInfo(info) : !isRootUser();
 
   if (remote.path && remote.exists) {
     return {
@@ -732,13 +731,15 @@ function tryResolveDocker() {
     }
   }
 
+  // Remote (DOCKER_HOST or the CLI context): never add a local socket next to
+  // it; dockerode would use the socket and PipeCraft would treat it as local.
+  if (options?.host) {
+    return describeRuntime("docker", options, { binaryPath: dockerBin });
+  }
   const preferred = options?.socketPath;
   const socketPath = firstUsablePath(dockerSocketCandidates(preferred), preferred);
   if (socketPath) {
     return describeRuntime("docker", { ...(options || {}), socketPath }, { binaryPath: dockerBin });
-  }
-  if (options?.host) {
-    return describeRuntime("docker", options, { binaryPath: dockerBin });
   }
   if (dockerBin && process.platform === "win32") {
     return describeRuntime(
@@ -779,6 +780,15 @@ function tryResolvePodman() {
     }
   }
 
+  if (cliResult.options?.host) {
+    return withPodmanMachineMeta(
+      describeRuntime("podman", cliResult.options, {
+        binaryPath: podmanBin,
+        rootless: cliResult.rootless,
+      }),
+      podmanBin
+    );
+  }
   const preferred = cliResult.options?.socketPath;
   const socketPath = firstUsablePath(podmanSocketCandidates(preferred), null);
   if (socketPath) {
@@ -788,15 +798,6 @@ function tryResolvePodman() {
         { ...(cliResult.options || {}), socketPath },
         { binaryPath: podmanBin, rootless: cliResult.rootless }
       ),
-      podmanBin
-    );
-  }
-  if (cliResult.options?.host) {
-    return withPodmanMachineMeta(
-      describeRuntime("podman", cliResult.options, {
-        binaryPath: podmanBin,
-        rootless: cliResult.rootless,
-      }),
       podmanBin
     );
   }
@@ -946,9 +947,11 @@ async function ensurePodmanMachineRunning(podmanBin) {
 
 function dockerDesktopWindowsExe() {
   const programFiles = process.env.ProgramFiles || "C:\\Program Files";
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
   const candidates = [
     path.join(programFiles, "Docker", "Docker", "Docker Desktop.exe"),
     "C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe",
+    path.join(localAppData, "Programs", "DockerDesktop", "Docker Desktop.exe"),
   ];
   return candidates.find((candidate) => pathLooksUsable(candidate)) || null;
 }
@@ -960,6 +963,92 @@ function spawnDetached(command, args = []) {
     windowsHide: true,
   });
   child.unref();
+}
+
+const WINDOWS_DOCKER_ENGINE_PIPE = "\\\\.\\pipe\\docker_engine";
+
+// Podman on Windows also listens on the Docker engine pipe. Docker Desktop
+// 4.85 then panics in startDockerAPIProxy and shows "backend exited before
+// becoming ready". https://github.com/docker/desktop-feedback/issues/578
+async function podmanOwnsDockerEnginePipe() {
+  if (process.platform !== "win32") {
+    return false;
+  }
+  if (!(await probePipe(WINDOWS_DOCKER_ENGINE_PIPE, 800))) {
+    return false;
+  }
+  try {
+    const docker = new Docker({
+      socketPath: WINDOWS_DOCKER_ENGINE_PIPE,
+      timeout: 4000,
+    });
+    const version = await docker.version();
+    return identifyEngineFromVersion(version) === "podman";
+  } catch {
+    return false;
+  }
+}
+
+const DOCKER_BLOCKED_BY_PODMAN = "DOCKER_BLOCKED_BY_PODMAN";
+
+function dockerBlockedByPodmanError() {
+  const error = new Error(
+    "Podman is still using \\\\.\\pipe\\docker_engine, so Docker Desktop was not started. " +
+      'Stop the Podman machine with "podman machine stop", then retry Docker. ' +
+      "Or choose Podman, which can keep running."
+  );
+  error.code = DOCKER_BLOCKED_BY_PODMAN;
+  return error;
+}
+
+async function podmanMachineTarget() {
+  const podmanBin = findPodmanBinary();
+  if (!podmanBin) {
+    return null;
+  }
+  try {
+    const listRaw = await runCli(podmanBin, ["machine", "list", "--format", "json"], CLI_TIMEOUT_MS);
+    const machineName = defaultMachineName(parseMachineList(listRaw));
+    return { podmanBin, nameArgs: machineName ? [machineName] : [] };
+  } catch {
+    return { podmanBin, nameArgs: [] };
+  }
+}
+
+// Docker Desktop 4.85 panics if it binds this pipe while Podman still holds it.
+// Stop the machine, let the pipe go, start Docker, then start Podman again.
+async function pausePodmanHoldingDockerPipe() {
+  if (!(await podmanOwnsDockerEnginePipe())) {
+    return null;
+  }
+  const target = await podmanMachineTarget();
+  if (!target) {
+    throw dockerBlockedByPodmanError();
+  }
+  await stopPodmanMachine(target.podmanBin, target.nameArgs);
+  const started = monotonicNow();
+  while (monotonicNow() - started < 20000) {
+    if (!(await podmanOwnsDockerEnginePipe())) {
+      return target;
+    }
+    await sleep(500);
+  }
+  if (await podmanOwnsDockerEnginePipe()) {
+    throw dockerBlockedByPodmanError();
+  }
+  return target;
+}
+
+function resumePodmanMachine(target) {
+  if (!target?.podmanBin) {
+    return;
+  }
+  startPodmanMachine(target.podmanBin, target.nameArgs).catch((error) => {
+    console.warn(
+      "Docker Desktop is running, but Podman did not start again:",
+      error?.message || error
+    );
+  });
 }
 
 // Start Docker Desktop (Win/mac) or the Docker unit (Linux). Does not wait for the API.
@@ -1017,11 +1106,23 @@ async function ensureDockerRuntime(known = null) {
     }
   }
 
-  await startDockerEngine();
-  if (process.platform === "win32") {
-    await waitForPath("\\\\.\\pipe\\dockerDesktopLinuxEngine", 30000);
+  const pausedPodman = await pausePodmanHoldingDockerPipe();
+  try {
+    await startDockerEngine();
+    if (process.platform === "win32") {
+      await waitForPath("\\\\.\\pipe\\dockerDesktopLinuxEngine", 30000);
+    }
+    const runtime = await waitForEngineReady("docker", DOCKER_READY_TIMEOUT_MS, already);
+    if (pausedPodman) {
+      resumePodmanMachine(pausedPodman);
+    }
+    return runtime;
+  } catch (error) {
+    if (pausedPodman) {
+      resumePodmanMachine(pausedPodman);
+    }
+    throw error;
   }
-  return waitForEngineReady("docker", DOCKER_READY_TIMEOUT_MS, already);
 }
 
 // Make Podman usable: start machine (Win/mac) or socket/service (Linux) if needed.
@@ -1056,7 +1157,7 @@ async function ensurePodmanRuntime(known = null) {
 
   const info = readPodmanInfo(podmanBin);
   const remote = remoteSocketFromInfo(info);
-  const rootless = isRootlessFromPodmanInfo(info) || !isRootUser();
+  const rootless = info ? isRootlessFromPodmanInfo(info) : !isRootUser();
   const rootfulSockets = new Set([defaultRootfulPodmanSocket(), "/var/run/podman/podman.sock"]);
   let socketPath = remote.path;
   if (rootless && rootfulSockets.has(socketPath)) {
@@ -1151,36 +1252,6 @@ function summarizeRuntimes(docker, podman) {
 }
 
 // Candidates for a chosen engine. Unset preference returns none — do not guess.
-function listRuntimeCandidates(preference = readRuntimePreference()) {
-  if (preference === "docker") {
-    const docker = tryResolveDocker();
-    return docker ? [docker] : [];
-  }
-  if (preference === "podman") {
-    const podman = tryResolvePodman();
-    return podman ? [podman] : [];
-  }
-  return [];
-}
-
-// Sync pick of the preferred/available engine (used by $docker getter).
-function resolveContainerRuntimeSync(forceRefresh = false) {
-  if (!forceRefresh && cachedRuntime) {
-    return cachedRuntime;
-  }
-
-  const preference = readRuntimePreference();
-  const candidates = listRuntimeCandidates(preference);
-  if (candidates.length === 0) {
-    const wanted =
-      preference === "podman" ? "Podman" : preference === "docker" ? "Docker" : "Docker or Podman";
-    throw new Error(`${wanted} is not installed or its socket could not be located.`);
-  }
-
-  cachedRuntime = candidates[0];
-  return cachedRuntime;
-}
-
 function setCachedRuntime(runtime) {
   cachedRuntime = runtime || null;
   if (runtime?.engine) {
@@ -1188,22 +1259,25 @@ function setCachedRuntime(runtime) {
   }
 }
 
-function clearRuntimeCache() {
-  cachedRuntime = null;
-}
-
-function setRuntimePreference(preference) {
-  persistRuntimePreference(preference);
-  clearRuntimeCache();
-  return preference;
-}
-
 function getCachedRuntime() {
   return cachedRuntime;
 }
 
-function getDockerodeOptionsFromContextSync() {
-  return getResolvedDockerodeOptions();
+// The one place dockerode clients are made (UI, store, probe, ping).
+function getDocker(runtime = cachedRuntime, extra = {}) {
+  const options = runtime?.options || getResolvedDockerodeOptions();
+  // docker-modem merges DOCKER_HOST into the options and a host beats a
+  // socketPath, so for a local socket clear what it would add.
+  const local = options.socketPath ? { host: undefined, port: undefined, protocol: undefined } : {};
+  return new Docker({ ...local, ...options, ...extra });
+}
+
+// Identity of an engine connection: caches (container user, Init support) key on it.
+function engineId(runtime) {
+  const o = runtime?.options || {};
+  const endpoint = o.socketPath || [o.protocol, o.host, o.port].filter(Boolean).join(":");
+  const security = (runtime?.securityOptions || []).join(",");
+  return [runtime?.engine || "unknown", endpoint, runtime?.version || "", security].join("|");
 }
 
 // Options object for `new Docker(...)`. Only the engine we connected to —
@@ -1225,94 +1299,6 @@ function identifyEngineFromVersion(versionInfo) {
     return "podman";
   }
   return "docker";
-}
-
-// True when the last ":..." part of a bind is options (ro/rw/Z), not a path.
-function lastSegmentIsMountOptions(segment) {
-  if (!segment) {
-    return false;
-  }
-  if (segment.startsWith("/") || segment.startsWith("\\")) {
-    return false;
-  }
-  // SELinux relabel flags are a single letter; must not be treated as a drive letter.
-  if (/^[zZ]$/.test(segment)) {
-    return true;
-  }
-  // Reject other single letters (e.g. stray Windows drive-letter fragments).
-  if (/^[A-Za-z]$/.test(segment)) {
-    return false;
-  }
-  return /^(ro|rw|z|Z)(,|$)/.test(segment) || segment.includes(",");
-}
-
-// Split "host:container[:opts]" safely — Windows drives use "C:" too.
-function parseBindSpec(bind) {
-  if (!bind || typeof bind !== "string") {
-    return null;
-  }
-  const windowsHost = bind.match(/^([A-Za-z]:[\\/][^:]*):(.*)$/);
-  let host;
-  let remainder;
-  if (windowsHost) {
-    host = windowsHost[1];
-    remainder = windowsHost[2];
-  } else {
-    const idx = bind.indexOf(":");
-    if (idx === -1) {
-      return null;
-    }
-    host = bind.slice(0, idx);
-    remainder = bind.slice(idx + 1);
-  }
-
-  const optionSep = remainder.lastIndexOf(":");
-  if (optionSep > 0 && lastSegmentIsMountOptions(remainder.slice(optionSep + 1))) {
-    return {
-      host,
-      container: remainder.slice(0, optionSep),
-      options: remainder.slice(optionSep + 1),
-    };
-  }
-  return { host, container: remainder, options: "" };
-}
-
-function formatBindSpec({ host, container, options }) {
-  if (!host || !container) {
-    return null;
-  }
-  return options ? `${host}:${container}:${options}` : `${host}:${container}`;
-}
-
-// C:\Users\... → /mnt/c/Users/... (how Podman's Windows VM sees the host disk).
-function windowsPathToWslMount(hostPath) {
-  const normalized = String(hostPath || "").replace(/\\/g, "/");
-  const match = normalized.match(/^([A-Za-z]):\/(.*)$/);
-  if (!match) {
-    return normalized;
-  }
-  return `/mnt/${match[1].toLowerCase()}/${match[2]}`;
-}
-
-// Rewrite Windows host paths for Podman: use machine mounts if known, else /mnt/<drive>/.
-function rewriteHostPathForPodman(hostPath, runtime) {
-  if (process.platform !== "win32") {
-    return String(hostPath || "").replace(/\\/g, "/");
-  }
-  const normalized = String(hostPath || "").replace(/\\/g, "/");
-  const mounts = Array.isArray(runtime?.machineMounts) ? runtime.machineMounts : [];
-  for (const mount of mounts) {
-    const source = String(mount.Source || mount.source || "").replace(/\\/g, "/");
-    const destination = mount.Destination || mount.destination || mount.Target || mount.target;
-    if (!source || !destination) {
-      continue;
-    }
-    if (normalized.toLowerCase().startsWith(source.toLowerCase())) {
-      const suffix = normalized.slice(source.length);
-      return `${destination}${suffix}`.replace(/\\/g, "/");
-    }
-  }
-  return windowsPathToWslMount(normalized);
 }
 
 // Read VM type + shared folders from `podman machine inspect` (Win/mac only).
@@ -1347,183 +1333,6 @@ function withPodmanMachineMeta(runtime, podmanBin) {
   };
 }
 
-// Append a mount option like :Z without duplicating it.
-function appendBindOption(bind, option) {
-  if (!bind) {
-    return bind;
-  }
-  const optionPattern = new RegExp(`(^|,)${option}(,|$)`);
-  const lastColon = bind.lastIndexOf(":");
-  if (lastColon === -1) {
-    return `${bind}:${option}`;
-  }
-  const lastPart = bind.slice(lastColon + 1);
-  if (lastSegmentIsMountOptions(lastPart)) {
-    if (optionPattern.test(lastPart) || /(^|,)z(,|$)/i.test(lastPart)) {
-      return bind;
-    }
-    return `${bind},${option}`;
-  }
-  return `${bind}:${option}`;
-}
-
-/**
- * Final pass on HostConfig.Binds before create/run:
- * - Windows Podman: rewrite C:\... → /mnt/c/...
- * - Linux Podman: add :Z for SELinux
- */
-function prepareBindMounts(binds) {
-  if (!Array.isArray(binds)) {
-    return binds;
-  }
-  const runtime = cachedRuntime || {};
-  return binds.map((bind) => {
-    const parsed = parseBindSpec(bind);
-    if (!parsed) {
-      return bind;
-    }
-    let { host, container, options } = parsed;
-    if (runtime.engine === "podman" && process.platform === "win32") {
-      host = rewriteHostPathForPodman(host, runtime);
-    }
-    let formatted = formatBindSpec({ host, container, options }) || bind;
-    if (runtime.engine === "podman" && process.platform === "linux") {
-      formatted = appendBindOption(formatted, "Z");
-    }
-    return formatted;
-  });
-}
-
-// Podman 5/6 on WSL uses netavark+nftables. Very old WSL kernels (before
-// 2.7.5) cannot apply that ruleset. Do not disable networking by default —
-// taxonomy and some pipelines need outbound access. Opt in with
-// PIPECRAFT_PODMAN_NETWORK_NONE=1 or localStorage pipecraft.podmanWindowsNetworkNone=1.
-function applyEngineHostConfig(hostConfig = {}) {
-  const runtime = cachedRuntime || {};
-  if (
-    runtime.engine === "podman" &&
-    process.platform === "win32" &&
-    !hostConfig.NetworkMode &&
-    shouldDisableWindowsPodmanNetwork()
-  ) {
-    return { ...hostConfig, NetworkMode: "none" };
-  }
-  return hostConfig;
-}
-
-function shouldDisableWindowsPodmanNetwork() {
-  if (process.env.PIPECRAFT_PODMAN_NETWORK_NONE === "1") {
-    return true;
-  }
-  try {
-    if (typeof localStorage !== "undefined") {
-      const stored = localStorage.getItem("pipecraft.podmanWindowsNetworkNone");
-      return stored === "1" || stored === "true";
-    }
-  } catch {
-    // Renderer-only storage; ignore in Node/main.
-  }
-  return false;
-}
-
-/**
- * Which user the container process should run as.
- *
- * Podman must run as 0:0:
- * - rootless: container UID 0 maps to the host user, so bind-mount writes are
- *   owned by you. Using hostUid:hostGid (e.g. 1000:1000) maps through the
- *   subordinate range and locks files as 100xxx on the host.
- * - rootful / Win / mac: 0:0 is writable; scripts chown via HOST_UID when needed.
- *
- * Docker normally runs as hostUid:hostGid so bind-mount outputs are already
- * owned by the user. Pass { asRoot: true } for images that must write into
- * root-owned paths inside the image (e.g. OptimOTU → /optimotu_targets). Those
- * scripts must chown bind mounts via HOST_UID afterward.
- *
- * Also honor the saved preference when cachedRuntime is briefly unset so we
- * never fall through to hostUid:hostGid under Podman by accident.
- */
-function getContainerUser(hostUid, hostGid, options = {}) {
-  const runtime = cachedRuntime || null;
-  const engine = runtime?.engine || readRuntimePreference();
-  if (engine === "podman" || options.asRoot) {
-    return "0:0";
-  }
-  if (hostUid == null || hostGid == null) {
-    return undefined;
-  }
-  return `${hostUid}:${hostGid}`;
-}
-
-/**
- * After a rootless Podman run, reclaim bind-mount files that were written as a
- * subordinate UID (lock icon in the file manager). Inside `podman unshare`,
- * UID 0 is the host user — chown to 0:0 remaps ownership back to you.
- * No-op for Docker / rootful / non-Linux / missing paths.
- */
-async function reclaimBindMountOwnership(hostPaths) {
-  if (process.platform === "win32") {
-    return;
-  }
-
-  let runtime = cachedRuntime;
-  let engine = runtime?.engine || readRuntimePreference();
-  if (!runtime && engine !== "docker") {
-    runtime = tryResolvePodman();
-    if (runtime) {
-      engine = "podman";
-    }
-  }
-  if (engine !== "podman") {
-    return;
-  }
-  if (runtime && runtime.rootless === false) {
-    return;
-  }
-
-  const paths = [...new Set((hostPaths || []).filter(Boolean))].filter((p) => {
-    try {
-      return fs.existsSync(p);
-    } catch {
-      return false;
-    }
-  });
-  if (!paths.length) {
-    return;
-  }
-
-  const podmanBin = runtime?.binaryPath || findExecutable("podman");
-  if (!podmanBin) {
-    return;
-  }
-
-  try {
-    await runCli(podmanBin, ["unshare", "chown", "-R", "0:0", ...paths], CLI_TIMEOUT_MS * 4);
-  } catch (error) {
-    console.warn(
-      "Could not reclaim bind-mount ownership via podman unshare:",
-      error?.message || error
-    );
-  }
-}
-
-/** Host paths from dockerode-style "host:container[:opts]" bind specs. */
-// Host paths of writable binds; read-only mounts cannot gain foreign-owned files.
-function hostPathsFromBinds(binds) {
-  if (!Array.isArray(binds)) {
-    return [];
-  }
-  return binds
-    .map((bind) => {
-      const parsed = parseBindSpec(bind);
-      if (!parsed || parsed.options.split(",").includes("ro")) {
-        return null;
-      }
-      return parsed.host;
-    })
-    .filter(Boolean);
-}
-
 function engineDisplayName(engine) {
   if (engine === "podman") {
     return "Podman";
@@ -1556,117 +1365,24 @@ function defaultMachineName(machines) {
   return selected?.Name || "";
 }
 
-async function getPodmanBinary() {
-  const cached = cachedRuntime?.engine === "podman" ? cachedRuntime.binaryPath : null;
-  return cached || findExecutable("podman");
-}
-
-// Win/mac Resource Manager: apply CPU/RAM then restart the machine.
-// On Windows, Podman uses WSL — `podman machine set --cpus/--memory` is not
-// supported there. Resources are global for all WSL2 distros via ~/.wslconfig.
-async function applyPodmanMachineResources({ cpus, memoryMiB }) {
-  const podmanBin = await getPodmanBinary();
-  if (!podmanBin) {
-    throw new Error("Podman CLI is not installed or not available in PATH.");
-  }
-
-  const listRaw = await runCli(podmanBin, ["machine", "list", "--format", "json"], CLI_TIMEOUT_MS);
-  const machineName = defaultMachineName(parseMachineList(listRaw));
-  const nameArgs = machineName ? [machineName] : [];
-
-  try {
-    await runCli(podmanBin, ["machine", "stop", ...nameArgs], MACHINE_TIMEOUT_MS);
-  } catch (error) {
-    const message = String(error?.stderr || error?.message || "");
-    if (!/not running|already stopped/i.test(message)) {
-      throw error;
-    }
-  }
-
-  if (process.platform === "win32") {
-    writeWslResourceConfig({
-      memoryGb: Math.max(1, Math.round(Number(memoryMiB) / 1024)),
-      processors: Math.max(1, Number(cpus) || 1),
-    });
-    // WSL must fully shut down before .wslconfig is picked up.
-    try {
-      await runCli("wsl.exe", ["--shutdown"], CLI_TIMEOUT_MS);
-    } catch (error) {
-      const message = String(error?.stderr || error?.message || "");
-      if (!/no running distributions|there are no distributions/i.test(message)) {
-        throw error;
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 8000));
-  } else {
-    // QEMU-backed machines (typical on some Linux/mac setups) support per-VM limits.
-    await runCli(
-      podmanBin,
-      ["machine", "set", "--cpus", String(cpus), "--memory", String(memoryMiB), ...nameArgs],
-      CLI_TIMEOUT_MS
-    );
-  }
-
-  await runCli(podmanBin, ["machine", "start", ...nameArgs], MACHINE_TIMEOUT_MS);
-  clearRuntimeCache();
-  return {
-    machineName: machineName || "default",
-    appliedVia: process.platform === "win32" ? "wslconfig" : "podman-machine-set",
-  };
-}
-
-function writeWslResourceConfig({ memoryGb, processors }) {
-  const wslConfigPath = path.join(os.homedir(), ".wslconfig");
-  let content = "";
-  if (fs.existsSync(wslConfigPath)) {
-    content = fs.readFileSync(wslConfigPath, "utf8");
-  }
-  if (!/\[wsl2\]/i.test(content)) {
-    content = content.trim().length ? `${content.trim()}\n\n[wsl2]\n` : "[wsl2]\n";
-  }
-  if (/^\s*memory\s*=/im.test(content)) {
-    content = content.replace(/^\s*memory\s*=\s*[^\r\n]+/im, `memory=${memoryGb}GB`);
-  } else {
-    content = content.replace(/\[wsl2\]/i, `[wsl2]\nmemory=${memoryGb}GB`);
-  }
-  if (/^\s*processors\s*=/im.test(content)) {
-    content = content.replace(/^\s*processors\s*=\s*[^\r\n]+/im, `processors=${processors}`);
-  } else {
-    content = content.replace(/\[wsl2\]/i, `[wsl2]\nprocessors=${processors}`);
-  }
-  fs.writeFileSync(wslConfigPath, content, "utf8");
-}
-
-module.exports = {
-  PREFERENCES,
-  appendBindOption,
-  applyEngineHostConfig,
-  applyPodmanMachineResources,
-  clearRuntimeCache,
+export {
   detectEngine,
   detectionIsStale,
   detectRuntimes,
+  DOCKER_BLOCKED_BY_PODMAN,
   engineDisplayName,
+  engineId,
   ensureDockerRuntime,
   ensurePodmanRuntime,
-  dockerDesktopWindowsExe,
   findExecutable,
   getCachedRuntime,
-  getContainerUser,
-  getDockerodeOptionsFromContextSync,
+  getDocker,
   getKnownRuntime,
-  getResolvedDockerodeOptions,
-  hostPathsFromBinds,
-  identifyEngineFromVersion,
-  listRuntimeCandidates,
-  parseHostToOptions,
   pingRuntime,
+  defaultMachineName,
+  parseMachineList,
   persistRuntimePreference,
-  prepareBindMounts,
+  runCli,
   readRuntimePreference,
-  reclaimBindMountOwnership,
-  resolveContainerRuntimeSync,
   setCachedRuntime,
-  setRuntimePreference,
-  writeWslResourceConfig,
 };

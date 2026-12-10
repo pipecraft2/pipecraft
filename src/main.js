@@ -1,24 +1,22 @@
+import "./utils/configureVue";
 import Vue from "vue";
 import App from "./App.vue";
 import router from "./router";
 import store from "./store";
 import './assets/swal.scss';
 import vuetify from "./plugins/vuetify";
-import { sync } from "vuex-router-sync";
-import os from 'os'
-import '@mdi/font/css/materialdesignicons.css';
-const Docker = require('dockerode');
+import "@mdi/font/css/materialdesignicons.css";
 // Fresh dockerode client each access so Docker↔Podman switches take effect.
-const { getResolvedDockerodeOptions } = require("./utils/containerRuntime");
+import { getDocker } from "./utils/containerRuntime";
 
-Object.defineProperty(Vue.prototype, '$docker', {
+Object.defineProperty(Vue.prototype, "$docker", {
   get() {
-    return new Docker(getResolvedDockerodeOptions());
-  }
+    return getDocker();
+  },
 });
 
-sync(store, router);
-Vue.config.productionTip = false;
+// The store reads the current route params (workflowName) in getters.
+router.afterEach((to) => store.commit("setRouteParams", to.params));
 
 new Vue({
   router,
@@ -39,12 +37,14 @@ new Vue({
       })
       .then(() => this.$store.dispatch('bootstrapContainerRuntime'))
       .catch(error => {
+        if (error?.code === "DOCKER_BLOCKED_BY_PODMAN") {
+          return;
+        }
         console.error('Failed to start container engine:', error);
       })
       .finally(() => {
         this.$store.dispatch('startDockerStatusMonitoring');
       });
-    this.$store.commit('setOsType', os.type());
     // Prevent blank screen in Electron builds
     if (this.$route.path != "/home") {
       this.$router.push("/home");

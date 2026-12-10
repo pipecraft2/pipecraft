@@ -1,0 +1,53 @@
+{
+  "_comment": "P-1, P-2, and P-3 share the full BioMockStds pair, downloaded from ENA into data/its2-illumina/. P-4 reads data/pacbio-its/MOCK/PACBvs__MOCK.fastq.gz. A pass is the pipeline containers exiting 0. expected and tolerance are unused until sequence counts are compared. P-5 and P-6 run only on local machines and are skipped until they have a runner.",
+  "cases": [
+    {
+      "id": "P-1",
+      "name": "DADA2 ASVs (FORWARD)",
+      "runsOn": ["github", "local"],
+      "dataDir": "its2-illumina",
+      "expected": "expected/P-1.json",
+      "tolerance": 0.02
+    },
+    {
+      "id": "P-2",
+      "name": "UNOISE ASVs",
+      "runsOn": ["github", "local"],
+      "dataDir": "its2-illumina",
+      "expected": "expected/P-2.json",
+      "tolerance": 0
+    },
+    {
+      "id": "P-3",
+      "name": "vsearch OTUs",
+      "runsOn": ["github", "local"],
+      "dataDir": "its2-illumina",
+      "expected": "expected/P-3.json",
+      "tolerance": 0
+    },
+    {
+      "id": "P-4",
+      "name": "NextITS Step 1 + 2",
+      "runsOn": ["github", "local"],
+      "dataDir": "pacbio-its",
+      "expected": "expected/P-4.json",
+      "tolerance": 0
+    },
+    {
+      "id": "P-5",
+      "name": "OptimOTU",
+      "runsOn": ["local"],
+      "dataDir": "its2-optimotu",
+      "expected": "expected/P-5.json",
+      "tolerance": 0
+    },
+    {
+      "id": "P-6",
+      "name": "FunBarONT",
+      "runsOn": ["local"],
+      "dataDir": "ont-funbaront",
+      "expected": "expected/P-6.json",
+      "tolerance": 0
+    }
+  ]
+}

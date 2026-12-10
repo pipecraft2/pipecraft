@@ -1,14 +1,28 @@
-const fs = require("fs");
-const path = require("path");
-const slash = require("slash");
+import fs from "fs";
+import path from "path";
+import slash from "slash";
+import { app as bridgeApp } from "./electronBridge";
+// Only resolves in the main process; undefined in the renderer.
+import * as electron from "electron";
+const electronMainApp = process.type === "browser" ? electron.app : undefined;
 
-const isDevelopment = process.env.NODE_ENV !== "production";
+// Unpackaged runs (vite dev server or `electron .`) use the repo's scripts folder.
+function isDevelopment() {
+  const app = getElectronApp();
+  if (!app) return process.env.NODE_ENV !== "production";
+  return !app.isPackaged;
+}
 
 function getElectronApp() {
   if (process.type === "browser") {
-    return require("electron").app;
+    return electronMainApp;
   }
-  return require("@electron/remote").app;
+  // Renderer: main-process app API through the preload bridge.
+  // Plain Node (pipeline tests) has no bridge; treat that as no app.
+  if (typeof window === "undefined" || !window.pipecraft) {
+    return undefined;
+  }
+  return bridgeApp;
 }
 
 function copyDirSync(srcDir, destDir) {
@@ -77,7 +91,7 @@ const VERSION_STAMP_FILE = ".pipecraft-version";
 // Linux production (AppImage) uses a userData copy of service_scripts because
 // the engine cannot reliably bind-mount paths under /tmp/.mount_* FUSE mounts.
 function needsHostCopy() {
-  return !isDevelopment && process.platform === "linux";
+  return !isDevelopment() && process.platform === "linux";
 }
 
 /**
@@ -107,7 +121,7 @@ function syncServiceScripts(appVersion) {
  * Returns the host path to service_scripts for Docker/Podman bind mounts.
  */
 function getServiceScriptsPath() {
-  if (isDevelopment) {
+  if (isDevelopment()) {
     return slash(path.join(process.cwd(), "src/pipecraft-core/service_scripts"));
   }
   if (!needsHostCopy()) {
@@ -120,7 +134,7 @@ function getServiceScriptsPath() {
   return hostPath;
 }
 
-module.exports = {
+export {
   syncServiceScripts,
   getServiceScriptsPath,
   getBundledScriptsPath,

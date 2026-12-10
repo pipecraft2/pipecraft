@@ -91,8 +91,7 @@
 </template>
 
 <script>
-const { ipcRenderer, shell } = require("electron");
-const { app } = require("@electron/remote");
+import { app, shell, updates } from "@/utils/electronBridge";
 
 const SKIP_KEY = "pipecraft.update.skippedVersion";
 const LAUNCH_CHECK_DELAY_MS = 4000;
@@ -155,31 +154,28 @@ export default {
     },
   },
   mounted() {
-    ipcRenderer.on("update-checking", this.onChecking);
-    ipcRenderer.on("update-available", this.onAvailable);
-    ipcRenderer.on("update-not-available", this.onNotAvailable);
-    ipcRenderer.on("download-progress", this.onDownloadProgress);
-    ipcRenderer.on("update-downloaded", this.onDownloaded);
-    ipcRenderer.on("update-error", this.onError);
+    this.unsubscribers = [
+      updates.on("update-checking", this.onChecking),
+      updates.on("update-available", this.onAvailable),
+      updates.on("update-not-available", this.onNotAvailable),
+      updates.on("download-progress", this.onDownloadProgress),
+      updates.on("update-downloaded", this.onDownloaded),
+      updates.on("update-error", this.onError),
+    ];
 
     setTimeout(() => {
-      ipcRenderer.send("update-check");
+      updates.check();
     }, LAUNCH_CHECK_DELAY_MS);
   },
   beforeDestroy() {
-    ipcRenderer.removeListener("update-checking", this.onChecking);
-    ipcRenderer.removeListener("update-available", this.onAvailable);
-    ipcRenderer.removeListener("update-not-available", this.onNotAvailable);
-    ipcRenderer.removeListener("download-progress", this.onDownloadProgress);
-    ipcRenderer.removeListener("update-downloaded", this.onDownloaded);
-    ipcRenderer.removeListener("update-error", this.onError);
+    (this.unsubscribers || []).forEach((off) => off());
   },
   methods: {
     onChecking() {
       this.state = "checking";
       this.error = null;
     },
-    onAvailable(_event, info) {
+    onAvailable(info) {
       this.newVersion = info && info.version ? info.version : null;
       if (this.newVersion && localStorage.getItem(SKIP_KEY) === this.newVersion) {
         this.state = "idle";
@@ -194,19 +190,19 @@ export default {
       if (this.silentLaunchCheck) return;
       this.popupOpen = true;
     },
-    onDownloadProgress(_event, progress) {
+    onDownloadProgress(progress) {
       this.state = "downloading";
       this.downloadPercent =
         progress && progress.percent != null ? progress.percent : null;
       this.popupOpen = true;
     },
-    onDownloaded(_event, info) {
+    onDownloaded(info) {
       this.newVersion = (info && info.version) || this.newVersion;
       this.state = "ready";
       this.downloadPercent = 100;
       this.popupOpen = true;
     },
-    onError(_event, message) {
+    onError(message) {
       this.state = "error";
       this.error = message || "Unknown error";
       if (this.silentLaunchCheck) return;
@@ -218,7 +214,7 @@ export default {
         this.silentLaunchCheck = false;
         this.state = "checking";
         this.error = null;
-        ipcRenderer.send("update-check");
+        updates.check();
         return;
       }
       // Forward the click to v-menu's activator so it toggles
@@ -231,10 +227,10 @@ export default {
     install() {
       this.state = "downloading";
       this.downloadPercent = 0;
-      ipcRenderer.send("update-download");
+      updates.download();
     },
     restartNow() {
-      ipcRenderer.send("update-install");
+      updates.install();
     },
     skipVersion() {
       if (this.newVersion) {

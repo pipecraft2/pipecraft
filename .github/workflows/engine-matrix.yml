@@ -1,0 +1,46 @@
+name: Engine matrix (Linux)
+
+# Manual, or on PRs that touch engine code. Not on every push.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - src/utils/containerRuntime.js
+      - src/utils/containerUser.js
+      - src/utils/containerLaunch.js
+      - src/utils/images.js
+      - src/utils/engineResources.js
+      - src/utils/fileMounts.js
+      - src/utils/hostInfo.js
+      - image_mapping.json
+      - .github/workflows/engine-matrix.yml
+      - .github/engine-setup.sh
+      - tests/smoke/engine-smoke.mjs
+      - tests/esm-register.mjs
+      - tests/esm-hooks.mjs
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [docker-rootful, docker-rootless, podman-rootful, podman-rootless, both]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: yarn
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+      - name: Set up ${{ matrix.engine }}
+        run: bash .github/engine-setup.sh ${{ matrix.engine }}
+      - name: Smoke test
+        run: node --import ./tests/esm-register.mjs tests/smoke/engine-smoke.mjs
+        env:
+          EXPECT: ${{ matrix.engine }}

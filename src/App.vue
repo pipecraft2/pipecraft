@@ -14,7 +14,9 @@
 
     <v-main>
       <transition name="fade">
-        <router-view />
+        <keep-alive include="ExpertMode">
+          <router-view />
+        </keep-alive>
       </transition>
     </v-main>
 

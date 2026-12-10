@@ -1,41 +1,48 @@
 import Vue from "vue";
 import Vuex from "vuex";
 import yaml from 'js-yaml';
-import os from "os";
 import fs from "fs";
 import path from "path";
-import { imageExists } from "dockerode-utils";
 import {
   detectEngine,
   detectionIsStale,
   detectRuntimes,
+  DOCKER_BLOCKED_BY_PODMAN,
   engineDisplayName,
+  engineId,
   ensureDockerRuntime,
   ensurePodmanRuntime,
   getCachedRuntime,
   getKnownRuntime,
-  getResolvedDockerodeOptions,
+  getDocker,
   pingRuntime,
   persistRuntimePreference,
   readRuntimePreference,
   setCachedRuntime,
 } from "../utils/containerRuntime";
 import { getWorkflowConfigPath } from "../utils/scriptsPath";
-var _ = require("lodash");
-const Swal = require("sweetalert2");
-const slash = require("slash");
-const { dialog } = require("@electron/remote");
-
-// Build a dockerode client for the currently selected Docker/Podman runtime.
-function getDockerInstance(runtime = getCachedRuntime()) {
-  const Docker = require("dockerode");
-  const options = runtime?.options || getResolvedDockerodeOptions();
-  return new Docker(options);
-}
+import { ensureContainerUser } from "../utils/containerUser";
+import { APP_LABEL, collectStreams, launchContainer, stoppedError, sweepByLabel } from "../utils/containerLaunch";
+import { AMD64, IMAGES, ensureImage } from "../utils/images";
+import hostInfo from "../utils/hostInfo";
+import _ from "lodash";
+import Swal from "sweetalert2";
+import slash from "slash";
+import { dialog } from "@/utils/electronBridge";
 
 // Bumped whenever an engine is activated, so a status check that started earlier
 // does not overwrite the newer result when its slow ping finally returns.
 let engineActivationCount = 0;
+// Pull events shown in the pull snackbar.
+const PULL_STATUS = {
+  Downloading: "Downloading...",
+  Extracting: "Extracting...",
+  "Verifying Checksum": "Verifying...",
+  "Pull complete": "Complete!",
+  "Pulling fs layer": "Preparing download...",
+};
+// Failed status pings in a row; one miss (a busy engine) does not drop it.
+let missedPings = 0;
 
 // Engine the session should use: explicit choice, saved default, or the only one installed.
 function chosenEngine(state) {
@@ -63,21 +70,22 @@ Vue.use(Vuex);
 
 export default new Vuex.Store({
   state: {
+    // Params of the current route (kept in step by router.afterEach in main.js).
+    routeParams: {},
     systemSpecs: {
       os: null,
       architecture: null,
-      userId: null,
-      groupId: null,
-      homeDir: null,
       dockerSettings: null,
-      CPU: null,
-      memory: null,
     },
     SUPPORTED_EXTENSIONS: [
       '.fastq', '.fasta', '.fq', '.fa', '.txt',
       '.fastq.gz', '.fasta.gz', '.fq.gz', '.fa.gz', '.txt.gz'
     ],
+    // dockerInfo: CPU/RAM chosen for workflow containers (Resource Manager);
+    // follows engineCapacity (the engine's /info) until the user changes it.
     dockerInfo: { NCPU: 1, MemTotal: 1073741824 },
+    engineCapacity: { NCPU: 0, MemTotal: 0 },
+    resourcesChosen: false,
     dockerStatus: "",
     // Default engine (docker/podman/unset) vs what this session connected to.
     containerRuntime: {
@@ -86,6 +94,7 @@ export default new Vuex.Store({
       sessionEngine: "",
       starting: false,
       startError: "",
+      startErrorCode: "",
       // User closed the error dialog; startError stays for status tooltips.
       startErrorDismissed: false,
       needChooser: false,
@@ -101,13 +110,17 @@ export default new Vuex.Store({
         podman: false,
       },
     },
-    OStype: "",
     Qcheck: {
       fileExtension: "",
       folderPath: "",
       reportReady: false,
       reportLoading: false,
     },
+    // Set by the Stop button; the running workflow treats whatever exit
+    // follows as "stopped" and starts no further steps.
+    stopRequested: false,
+    // Number of workflow runs that have started but not fully ended.
+    workflowRunCount: 0,
     runInfo: {
       active: false,
       type: null,
@@ -2981,7 +2994,7 @@ export default new Vuex.Store({
           },
           {
             name: "truncqual",
-            value: null,
+            value: 2,
             disabled: "never",
             tooltip:
               "tuncate sequences starting from the first base with the specified base quality score value or lower (0 or empty field = no action taken)",
@@ -3027,7 +3040,7 @@ export default new Vuex.Store({
         Inputs: [
           {
             name: "maxee",
-            value: 1,
+            value: 2,
             disabled: "never",
             tooltip:
               "maximum number of expected errors per sequence. Sequences with higher error rates will be discarded",
@@ -3713,7 +3726,7 @@ export default new Vuex.Store({
           },
           {
             name: "truncqual",
-            value: null,
+            value: 2,
             disabled: "never",
             tooltip:
               "tuncate sequences starting from the first base with the specified base quality score value or lower (0 or empty field = no action taken)",
@@ -3759,7 +3772,7 @@ export default new Vuex.Store({
         Inputs: [
           {
             name: "maxee",
-            value: 1,
+            value: 2,
             disabled: "never",
             tooltip:
               "maximum number of expected errors per sequence. Sequences with higher error rates will be discarded",
@@ -4472,7 +4485,7 @@ export default new Vuex.Store({
       {
         tooltip: "Specify target taxa and sequence orientation",
         scriptName:"xxx.sh",
-        imageName: "pipecraft/optimotu:5.1",
+        imageName: IMAGES.optimotu,
         serviceName: "target taxa and sequence orientation",
         manualLink: "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#target-taxa-and-sequence-orientation",
         disabled: "never",
@@ -4545,7 +4558,7 @@ export default new Vuex.Store({
                     in the positive control samples, and their presence in other samples is indicative of cross-contamination. 
                     In practice both types are treated the same by the pipeline, they are just reported separately.`,
         scriptName:"xxx.sh",
-        imageName: "pipecraft/optimotu:5-pc1.2.0",
+        imageName: IMAGES.optimotu,
         serviceName: "control sequences",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#control-sequences",
@@ -4575,7 +4588,7 @@ export default new Vuex.Store({
       {
         tooltip: "remove primers sequences and trim the reads; discards all reads that contain N's (ambiguous bases) for following dada2 denoising",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5-pc1.2.0",
+        imageName: IMAGES.optimotu,
         serviceName: "cut primers and trim reads",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#cut-primers-and-trim-reads",
@@ -4673,7 +4686,7 @@ export default new Vuex.Store({
       {
         tooltip: "quality filtering with DADA2 'filterAndTrim' function",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5-pc1.2.0",
+        imageName: IMAGES.optimotu,
         serviceName: "quality filtering",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#id12",
@@ -4706,7 +4719,7 @@ export default new Vuex.Store({
         tooltip: `NON-COSTUMIZABLE SETTINGS here! DADA2 denoising with learnErrors(), dada() and mergePairs() functions with default DADA2 parameters. 
                   Sequences with binned quality scores, as produced by newer Illumina sequencers, are automatically detected, and the error model is adjusted accordingly.`,
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5-pc1.2.0",
+        imageName: IMAGES.optimotu,
         serviceName: "denoising and merging paired-end reads",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#denoising-and-merging-paired-end-reads",
@@ -4719,7 +4732,7 @@ export default new Vuex.Store({
       {
         tooltip: `NON-COSTUMIZABLE SETTINGS here! Chimera filtering with DADA2 'removeBimeraDenovo()' function and vsearch 'uchime_ref' function`,
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5-pc1.2.0",
+        imageName: IMAGES.optimotu,
         serviceName: "chimera filtering",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#id13",
@@ -4732,7 +4745,7 @@ export default new Vuex.Store({
       {
         tooltip: "Filter tag-jumps with UNCROSS2",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5-pc1.2.0",
+        imageName: IMAGES.optimotu,
         serviceName: "filter tag-jumps",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#filter-tag-jumps",
@@ -4768,7 +4781,7 @@ export default new Vuex.Store({
       {
         tooltip: "Statistical sequence models are used for 1) aligning ASVs prior to use of protax and/or NUMT detection; 2) filtering ASVs to remove spurious sequences",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5-pc1.2.0",
+        imageName: IMAGES.optimotu,
         serviceName: "Amplicon model setting",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#amplicon-model-setting",
@@ -4881,7 +4894,7 @@ export default new Vuex.Store({
       {
         tooltip: "Settings for Protax classification",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5-pc1.2.0",
+        imageName: IMAGES.optimotu,
         serviceName: "Protax classification",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#protax-classification",
@@ -4927,7 +4940,7 @@ export default new Vuex.Store({
       {
         tooltip: "Clustering",
         scriptName: "xxx.sh",
-        imageName: "pipecraft/optimotu:5-pc1.2.0",
+        imageName: IMAGES.optimotu,
         serviceName: "Clustering",
         manualLink:
           "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#id14",
@@ -4954,7 +4967,7 @@ export default new Vuex.Store({
         tooltip:
           "Settings for STEP_1 (sequence filtering processes per sequencing run) in NextITS pipeline",
         scriptName: "",
-        imageName: "pipecraft/nextits:1.1.0-pc1.2.0",
+        imageName: IMAGES.nextits,
         serviceName: "Step_1",
         manualLink: "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#nextits",
         disabled: "never",
@@ -5119,7 +5132,7 @@ export default new Vuex.Store({
       {
         tooltip: "Settings for STEP_2 (clustering) in NextITS pipeline",
         scriptName: "",
-        imageName: "pipecraft/nextits:1.1.0-pc1.2.0",
+        imageName: IMAGES.nextits,
         serviceName: "Step_2",
         manualLink: "https://pipecraft2-manual.readthedocs.io/en/latest/pre-defined_pipelines.html#nextits",
         disabled: "never",
@@ -5302,7 +5315,7 @@ export default new Vuex.Store({
       {
         tooltip: "General pipeline configuration options",
         scriptName: "FunBarONT_Pipeline.sh",
-        imageName: "pipecraft/funbaront:1-pc1.2.0",
+        imageName: IMAGES.funbaront,
         serviceName: "pipeline options",
         manualLink: "https://github.com/mdziurzynski/ont_fungal_barcoding_pipeline",
         disabled: "never",
@@ -5409,7 +5422,7 @@ export default new Vuex.Store({
       {
         tooltip: "VSEARCH clustering parameters",
         scriptName: "FunBarONT_Pipeline.sh",
-        imageName: "pipecraft/funbaront:1-pc1.2.0",
+        imageName: IMAGES.funbaront,
         serviceName: "VSEARCH clustering",
         manualLink: "https://github.com/torognes/vsearch",
         disabled: "never",
@@ -5441,7 +5454,7 @@ export default new Vuex.Store({
       {
         tooltip: "Taxonomy assignment using BLAST against reference database. BLAST database will be automatically created from the provided reference file.",
         scriptName: "FunBarONT_Pipeline.sh",
-        imageName: "pipecraft/funbaront:1-pc1.2.0",
+        imageName: IMAGES.funbaront,
         serviceName: "taxonomy assignment",
         manualLink: "https://blast.ncbi.nlm.nih.gov/Blast.cgi",
         disabled: "never",
@@ -6376,6 +6389,13 @@ export default new Vuex.Store({
   },
   getters: {
     isDockerActive: state => state.dockerStatus === "running",
+    // What a container gets: the chosen CPU/RAM, capped at what the engine
+    // has (a VM engine may have fewer CPUs than the host, and Docker rejects
+    // a larger NanoCpus). Win/mac may choose more, applied by a VM restart.
+    containerResources: ({ dockerInfo: chosen, engineCapacity: cap }) => ({
+      NCPU: cap.NCPU ? Math.min(chosen.NCPU, cap.NCPU) : chosen.NCPU,
+      MemTotal: cap.MemTotal ? Math.min(chosen.MemTotal, cap.MemTotal) : chosen.MemTotal,
+    }),
     activeEngine: state => state.containerRuntime.active,
     sessionEngine: state => state.containerRuntime.sessionEngine,
     bothEnginesDetected: state =>
@@ -6518,9 +6538,9 @@ export default new Vuex.Store({
     },
     customWorkflowReady: (state) => {
       let Ready = [];
-      if (state.route.params.workflowName) {
+      if (state.routeParams.workflowName) {
         Ready.push(true);
-        state[state.route.params.workflowName].forEach((step) => {
+        state[state.routeParams.workflowName].forEach((step) => {
           if (step.selected == true || step.selected == "always") {
             step.Inputs.forEach((input) => {
               if (
@@ -6575,17 +6595,19 @@ export default new Vuex.Store({
         ? mostCommonExtension 
         : null;
     },
-    setOsType(state, osType) {
-      state.OStype = osType;
-    },
     setNCPU(state, value) {
       state.dockerInfo.NCPU = value;
+      state.resourcesChosen = true;
     },
     setMemTotal(state, value) {
       state.dockerInfo.MemTotal = value;
+      state.resourcesChosen = true;
     },
-    setDockerInfo(state, info) {
-      state.dockerInfo = info;
+    setEngineCapacity(state, { NCPU, MemTotal }) {
+      state.engineCapacity = { NCPU, MemTotal };
+      if (!state.resourcesChosen) {
+        state.dockerInfo = { NCPU, MemTotal };
+      }
     },
     activatePullLoader(state) {
       state.pullLoader.active = true;
@@ -6593,7 +6615,18 @@ export default new Vuex.Store({
     deactivatePullLoader(state) {
       state.pullLoader.active = false;
     },
-    // runInfo: { active: false, type: null, step: null, nrOfSteps: null },
+    addWorkflowRun(state) {
+      state.workflowRunCount += 1;
+    },
+    removeWorkflowRun(state) {
+      state.workflowRunCount = Math.max(0, state.workflowRunCount - 1);
+    },
+    setStopRequested(state, value) {
+      state.stopRequested = Boolean(value);
+    },
+    setRunContainerID(state, containerID) {
+      state.runInfo.containerID = containerID || null;
+    },
     resetRunInfo(state) {
       state.runInfo = {
         active: false,
@@ -6709,8 +6742,14 @@ export default new Vuex.Store({
     setRuntimeStarting(state, starting) {
       state.containerRuntime.starting = Boolean(starting);
     },
-    setRuntimeStartError(state, message) {
-      state.containerRuntime.startError = message || "";
+    setRuntimeStartError(state, payload) {
+      if (payload && typeof payload === "object") {
+        state.containerRuntime.startError = payload.message || "";
+        state.containerRuntime.startErrorCode = payload.code || "";
+      } else {
+        state.containerRuntime.startError = payload || "";
+        state.containerRuntime.startErrorCode = "";
+      }
       state.containerRuntime.startErrorDismissed = false;
     },
     dismissRuntimeStartError(state) {
@@ -6756,8 +6795,8 @@ export default new Vuex.Store({
       let step = _.cloneDeep(payload.step);
       state.selectedSteps.push(step);
     },
-    DraggableUpdate(state, value) {
-      state.selectedSteps = value;
+    setRouteParams(state, params) {
+      state.routeParams = { ...params };
     },
     blastSwitch(state, value) {
       if (value == "blastn") {
@@ -6976,40 +7015,14 @@ export default new Vuex.Store({
   actions: {
     async gatherSystemSpecs({ commit }) {
       try {
-
-        // Get OS type
-        const platform = os.platform();
-        const osType = platform === 'win32' ? 'windows' : 
-                       platform === 'darwin' ? 'mac' : 
-                       platform === 'linux' ? 'linux' : 'unknown';
-  
-        // Get architecture
-        const arch = os.arch();
-  
-        // Get user and group IDs (Unix-like systems)
-        let userId = null;
-        let groupId = null;
-        if (platform !== 'win32') {
-          userId = process.getuid();
-          groupId = process.getgid();
-        }
-  
-        // Get home directory
-        const homeDir = os.homedir();
-
-        // Get cores
-        const cpuCores = os.cpus().length;
-
-        // Get total memory
-        const totalMemory = os.totalmem();
-  
+        const platform = hostInfo.platform;
         // Docker Desktop JSON is used to apply CPU/RAM on macOS (and Linux
         // Desktop). Windows WSL2 does not read those keys — VM limits live in
         // %UserProfile%\.wslconfig.
         let dockerSettings = null;
 
         if (platform === 'darwin') {
-          const macDir = path.join(os.homedir(), 'Library', 'Group Containers', 'group.com.docker');
+          const macDir = path.join(hostInfo.home, 'Library', 'Group Containers', 'group.com.docker');
           const macSettingsPath = path.join(macDir, 'settings-store.json');
           const macLegacyPath = path.join(macDir, 'settings.json');
           if (fs.existsSync(macSettingsPath)) {
@@ -7019,8 +7032,8 @@ export default new Vuex.Store({
           }
         } else if (platform === 'linux') {
           // Check Docker Desktop first, then fallback to regular Docker
-          const desktopSettingsPath = path.join(os.homedir(), '.docker', 'desktop', 'settings-store.json');
-          const regularSettingsPath = path.join(os.homedir(), '.docker', 'settings-store.json');
+          const desktopSettingsPath = path.join(hostInfo.home, '.docker', 'desktop', 'settings-store.json');
+          const regularSettingsPath = path.join(hostInfo.home, '.docker', 'settings-store.json');
           if (fs.existsSync(desktopSettingsPath)) {
             dockerSettings = desktopSettingsPath;
           } else if (fs.existsSync(regularSettingsPath)) {
@@ -7028,17 +7041,7 @@ export default new Vuex.Store({
           }
         }
   
-        const specs = {
-          os: osType,
-          architecture: arch,
-          userId,
-          groupId,
-          homeDir,
-          dockerSettings,
-          CPU: cpuCores,
-          memory: totalMemory
-        };
-  
+        const specs = { os: hostInfo.os, architecture: hostInfo.arch, dockerSettings };
         commit('setSystemSpecs', specs);
         return specs;
       } catch (error) {
@@ -7047,87 +7050,82 @@ export default new Vuex.Store({
       }
     },
     async imageCheck({ commit }, imageName) {
-      const docker = getDockerInstance();
-      console.log(imageName);
-
-      // Force amd64 everywhere: PipeCraft's published images are amd64-only,
-      // so on arm64 hosts (Apple Silicon) we rely on Docker Desktop's Rosetta /
-      // QEMU emulation. Without an explicit platform, the daemon defaults to the
-      // host arch and pull fails with "no matching manifest for linux/arm64/v8".
-      const PLATFORM = "linux/amd64";
-      const imageNameWithTag = imageName.indexOf(":") > 0 ? imageName : `${imageName}:latest`;
-
-      let gotImg = await imageExists(docker, imageNameWithTag);
-      if (gotImg) return;
-
-      commit("activatePullLoader");
-      console.log(`Pulling image ${imageNameWithTag} (${PLATFORM})`);
-
+      let pulling = false;
       try {
-        const layerProgress = new Map();
-
-        const onProgress = (event) => {
-          if (event.status === "Downloading" && event.progressDetail) {
-            const { current, total } = event.progressDetail;
-            if (current && total) {
-              layerProgress.set(event.id, { current, total });
-
-              let totalCurrent = 0;
-              let totalTotal = 0;
-              layerProgress.forEach(({ current, total }) => {
-                totalCurrent += current;
-                totalTotal += total;
-              });
-
-              const percent = Math.round((totalCurrent / totalTotal) * 100);
-              commit("updatePullProgress", percent);
-              commit("updatePullStatus", "Downloading...");
+        await ensureImage(getDocker(), imageName, {
+          platform: AMD64,
+          onProgress: ({ status, percent }) => {
+            if (!pulling) {
+              pulling = true;
+              console.log(`Pulling image ${imageName} (${AMD64})`);
+              commit("activatePullLoader");
             }
-          } else if (event.status === "Extracting") {
-            commit("updatePullStatus", "Extracting...");
-          } else if (event.status === "Verifying Checksum") {
-            commit("updatePullStatus", "Verifying...");
-          } else if (event.status === "Pull complete") {
-            commit("updatePullStatus", "Complete!");
-          } else if (event.status === "Pulling fs layer") {
-            commit("updatePullStatus", "Preparing download...");
-          }
-        };
-
-        await new Promise((resolve, reject) => {
-          docker.pull(imageNameWithTag, { platform: PLATFORM }, (pullErr, stream) => {
-            if (pullErr) return reject(pullErr);
-            if (!stream) return reject(new Error(`Image '${imageNameWithTag}' could not be pulled`));
-            docker.modem.followProgress(
-              stream,
-              (err) => (err ? reject(err) : resolve()),
-              onProgress
-            );
-          });
+            if (status === "Downloading") commit("updatePullProgress", percent);
+            if (PULL_STATUS[status]) commit("updatePullStatus", PULL_STATUS[status]);
+          },
         });
-
-        console.log(`Pull complete`);
-        commit("deactivatePullLoader");
       } catch (error) {
         console.error("Error pulling image:", error);
-        commit("deactivatePullLoader");
         throw error;
+      } finally {
+        if (pulling) commit("deactivatePullLoader");
       }
     },
-    async clearContainerConflicts(_, Hostname) {
-      console.log(Hostname);
-      const docker = getDockerInstance()
-      let container = docker.getContainer(Hostname);
-      let nameConflicts = await container
-        .remove({ force: true })
-        .then(async () => {
-          return "Removed conflicting duplicate container";
-        })
-        .catch(() => {
-          return "No conflicting container names";
-        });
-      console.log(nameConflicts);
-      return nameConflicts;
+    // One container of a run (Run.vue and the QC view): image, name conflicts,
+    // the run's locked user, then the shared launch path. Removes it on exit.
+    async runContainer({ state, getters, dispatch }, { userLock, log, sanitizeChunk, env = [], ...spec }) {
+      // Stop pressed before this step started (e.g. between steps): do not pull or create anything.
+      if (state.stopRequested) {
+        throw stoppedError();
+      }
+      await dispatch("imageCheck", spec.imageName);
+      await dispatch("clearContainerConflicts", spec.containerName);
+      const userMode = await userLock.get();
+      // Stop pressed while the image was pulling or the probe ran: there is
+      // no container yet, so do not create one.
+      if (state.stopRequested) {
+        throw stoppedError();
+      }
+      const { NCPU, MemTotal } = getters.containerResources;
+      return launchContainer(
+        getDocker(),
+        {
+          ...spec,
+          // Base env every script gets; step env comes after and wins.
+          env: [
+            `fileFormat=${state.data.fileFormat}`,
+            `readType=${state.data.readType}`,
+            `cores=${NCPU}`,
+            `memoryBytes=${MemTotal}`,
+            `HOST_OS=${hostInfo.os}`,
+            `HOST_ARCH=${hostInfo.arch}`,
+            ...env,
+          ],
+          hostConfig: { Memory: MemTotal, NanoCpus: Math.round(Number(NCPU) * 1e9) },
+        },
+        {
+          userMode,
+          shouldAbort: () => state.stopRequested,
+          handleStreams: (stdout, stderr) => collectStreams(stdout, stderr, { log, sanitizeChunk }),
+        }
+      );
+    },
+    // Free the name for a new container. Removes PipeCraft's own container
+    // (labelled, or a stopped one from an older version); never a running
+    // container that PipeCraft did not start.
+    async clearContainerConflicts(_, name) {
+      const container = getDocker().getContainer(name);
+      const info = await container.inspect().catch((error) => {
+        if (error?.statusCode === 404) return null;
+        throw error;
+      });
+      if (!info) return;
+      if (info.State?.Running && info.Config?.Labels?.[APP_LABEL] !== "1") {
+        throw new Error(`A running container named "${name}" was not started by PipeCraft. Stop or rename it, then start again.`);
+      }
+      await container.remove({ v: true, force: true }).catch((error) => {
+        if (error?.statusCode !== 404) throw error;
+      });
     },
     async generateOptimOTUYamlConfig({state}) {
       try {// Set default values
@@ -7206,7 +7204,7 @@ export default new Vuex.Store({
         throw error;
       }
     },
-    async generateFunBarONTConfig({state}) {
+    async generateFunBarONTConfig({ state, getters }) {
       try {
         // Get inputs from different sections
         const pipelineConfig = state.FunBarONT[0];  // pipeline options section
@@ -7227,7 +7225,7 @@ export default new Vuex.Store({
         const useItsx = pipelineConfig.Inputs.find(i => i.name === 'use_itsx')?.value ?? true;
         const outputAllPolished = pipelineConfig.Inputs.find(i => i.name === 'output_all_polished_seqs')?.value ?? false;
         const relAbuThreshold = pipelineConfig.Inputs.find(i => i.name === 'rel_abu_threshold')?.value ?? 10;
-        const cpuThreads = state.dockerInfo?.NCPU ?? 8;
+        const cpuThreads = getters.containerResources.NCPU;
         const medakaModel = pipelineConfig.Inputs.find(i => i.name === 'medaka_model')?.value || "r1041_e82_400bps_hac_variant_v4.3.0";
         const chopperQuality = pipelineConfig.Inputs.find(i => i.name === 'chopper_quality')?.value ?? 10;
         const chopperMinLength = pipelineConfig.Inputs.find(i => i.name === 'chopper_min_read_length')?.value ?? 150;
@@ -7292,22 +7290,29 @@ export default new Vuex.Store({
         throw error;
       }
     },
-    async fetchDockerInfo({ commit, state }) {
-      if (state.OStype === 'Linux') {
-        state.dockerInfo.NCPU = os.cpus().length
-        state.dockerInfo.MemTotal = os.totalmem()
-      } else {
-        try {
-          const docker = getDockerInstance()
-          const info = await docker.info();
-          commit("setDockerInfo", info);
-        } catch (error) {
-          // Leave dockerInfo unchanged. Workflows cannot start while the engine
-          // is inactive; resources are refreshed when status monitoring sees
-          // it become "running" (and again when opening Resource Manager).
-          console.error("Failed to fetch container engine info:", error);
-        }
+    async fetchDockerInfo({ commit }) {
+      try {
+        const { NCPU, MemTotal } = await getDocker().info();
+        commit("setEngineCapacity", { NCPU, MemTotal });
+      } catch (error) {
+        // Leave the values unchanged. Workflows cannot start while the engine
+        // is inactive; resources are refreshed when status monitoring sees
+        // it become "running" (and again when opening Resource Manager).
+        console.error("Failed to fetch container engine info:", error);
       }
+    },
+    // Which user containers run as on the active engine (measured once per
+    // engine, see utils/containerUser.js). `quiet` skips the offline warning.
+    async resolveContainerUser(_, { quiet = false } = {}) {
+      const runtime = getCachedRuntime();
+      if (!runtime?.options) {
+        throw new Error("No container engine is connected. Choose Docker or Podman in Resource Manager.");
+      }
+      const mode = await ensureContainerUser({ docker: getDocker(runtime), runtime });
+      if (mode.warning && !quiet) {
+        Swal.fire({ toast: true, position: "top-end", icon: "warning", title: mode.warning, showConfirmButton: false, timer: 8000, theme: "dark" });
+      }
+      return mode;
     },
     async setDefaultRuntime({ commit }, engine) {
       const preference = persistRuntimePreference(engine || "");
@@ -7358,12 +7363,24 @@ export default new Vuex.Store({
           [connected.engine]: true,
         });
         await dispatch("fetchDockerInfo");
+        // Leftovers of earlier runs (e.g. the app was killed mid-run).
+        if (!state.workflowRunCount) {
+          sweepByLabel(getDocker(connected), `${APP_LABEL}=1`, { stoppedOnly: true });
+        }
+        // Measure the container user for this engine in the background (cached
+        // per engine, so switching back does not re-probe). Runs await it.
+        dispatch("resolveContainerUser", { quiet: true }).catch((err) =>
+          console.warn("Container user probe failed:", err?.message || err)
+        );
         return "running";
       } catch (error) {
         setCachedRuntime(null);
         commit("setActiveRuntime", null);
         commit("updateDockerStatus", "stopped");
-        commit("setRuntimeStartError", error?.message || String(error));
+        commit("setRuntimeStartError", {
+          message: error?.message || String(error),
+          code: error?.code || "",
+        });
         if (state.containerRuntime.available.docker && state.containerRuntime.available.podman) {
           commit("setNeedChooser", true);
         }
@@ -7412,12 +7429,20 @@ export default new Vuex.Store({
       if (dockerInstalled && podmanInstalled) {
         const preference = state.containerRuntime.preference;
         if (preference === "docker" || preference === "podman") {
-          await dispatch("activateEngine", {
-            engine: preference,
-            persistDefault: false,
-            start: true,
-            known: knownFor(preference),
-          });
+          try {
+            await dispatch("activateEngine", {
+              engine: preference,
+              persistDefault: false,
+              start: true,
+              known: knownFor(preference),
+            });
+          } catch (error) {
+            // The chooser already explains this. It is not a failed startup.
+            if (error?.code === DOCKER_BLOCKED_BY_PODMAN) {
+              return { needChooser: true };
+            }
+            throw error;
+          }
           return { needChooser: false };
         }
         commit("setNeedChooser", true);
@@ -7462,8 +7487,12 @@ export default new Vuex.Store({
           if (!connected || superseded()) {
             return false;
           }
-          setCachedRuntime(connected);
-          commit("setActiveRuntime", connected);
+          missedPings = 0;
+          // Same engine: keep the cached object, so code holding it stays valid.
+          if (engineId(connected) !== engineId(getCachedRuntime())) {
+            setCachedRuntime(connected);
+            commit("setActiveRuntime", connected);
+          }
           commit("updateDockerStatus", "running");
           if (!wasRunning) {
             await dispatch("fetchDockerInfo");
@@ -7494,6 +7523,12 @@ export default new Vuex.Store({
       if (superseded()) {
         return state.dockerStatus;
       }
+      // Keep the engine through one missed ping, and while a workflow runs
+      // (Stop needs it; the run itself notices a dead engine).
+      if (wasRunning && !force && (state.workflowRunCount > 0 || (missedPings += 1) < 2)) {
+        return state.dockerStatus;
+      }
+      missedPings = 0;
       setCachedRuntime(null);
       commit("setActiveRuntime", null);
       commit("updateDockerStatus", "stopped");

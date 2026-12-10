@@ -1,0 +1,4 @@
+Put one folder here per `dataDir` in tests/pipelines/cases.json.
+
+The fastq files are not committed. Expected counts go in tests/pipelines/expected/.
+The command that turns a data folder into output goes in tests/pipelines/runners/.
