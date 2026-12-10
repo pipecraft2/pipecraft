@@ -18,6 +18,10 @@ function getElectronApp() {
     return electronMainApp;
   }
   // Renderer: main-process app API through the preload bridge.
+  // Plain Node (pipeline tests) has no bridge; treat that as no app.
+  if (typeof window === "undefined" || !window.pipecraft) {
+    return undefined;
+  }
   return bridgeApp;
 }
 

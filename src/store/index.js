@@ -2994,7 +2994,7 @@ export default new Vuex.Store({
           },
           {
             name: "truncqual",
-            value: null,
+            value: 2,
             disabled: "never",
             tooltip:
               "tuncate sequences starting from the first base with the specified base quality score value or lower (0 or empty field = no action taken)",
@@ -3040,7 +3040,7 @@ export default new Vuex.Store({
         Inputs: [
           {
             name: "maxee",
-            value: 1,
+            value: 2,
             disabled: "never",
             tooltip:
               "maximum number of expected errors per sequence. Sequences with higher error rates will be discarded",
@@ -3726,7 +3726,7 @@ export default new Vuex.Store({
           },
           {
             name: "truncqual",
-            value: null,
+            value: 2,
             disabled: "never",
             tooltip:
               "tuncate sequences starting from the first base with the specified base quality score value or lower (0 or empty field = no action taken)",
@@ -3772,7 +3772,7 @@ export default new Vuex.Store({
         Inputs: [
           {
             name: "maxee",
-            value: 1,
+            value: 2,
             disabled: "never",
             tooltip:
               "maximum number of expected errors per sequence. Sequences with higher error rates will be discarded",

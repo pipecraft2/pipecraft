@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# CI only (engine-matrix.yml): leave exactly one container engine reachable on
-# a GitHub ubuntu-24.04 runner. Usage: engine-setup.sh <engine>-<rootful|rootless>
+# CI only (engine-matrix.yml): prepare container engines on a GitHub ubuntu-24.04
+# runner. Usage: engine-setup.sh <docker|podman>-<rootful|rootless>
+#                engine-setup.sh both
+# `both` leaves rootful Docker running and also starts the rootful Podman socket.
 set -euxo pipefail
 mode="$1"
 
@@ -37,6 +39,11 @@ case "$mode" in
   podman-rootless)
     stop_docker
     systemctl --user start podman.socket
+    ;;
+  both)
+    sudo systemctl start podman.socket
+    sudo chmod 755 /run/podman
+    sudo chmod 666 /run/podman/podman.sock
     ;;
   *) echo "unknown mode: $mode" >&2; exit 2 ;;
 esac

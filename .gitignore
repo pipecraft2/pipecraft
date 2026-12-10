@@ -5,6 +5,12 @@ __pycache__/
 desktop.ini
 /dist
 /testData
+/tests/pipelines/data/*
+!/tests/pipelines/data/.gitkeep
+!/tests/pipelines/data/pacbio-its/
+!/tests/pipelines/data/pacbio-its/MOCK/
+!/tests/pipelines/data/pacbio-its/MOCK/PACBvs__MOCK.fastq.gz
+/tests/pipelines/out/
 /src/pipecraft-core/service_scripts/NextFlowConfig.json
 /src/pipecraft-core/service_scripts/pipeline_options.yaml
 /image_development/*.zip
