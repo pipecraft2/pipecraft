@@ -30,7 +30,7 @@ if (osName === "windows") {
   one(`NSIS x64 installer (pipecraft Setup ${version}.exe)`, (file) => file === `pipecraft Setup ${version}.exe`);
   has("latest.yml");
 } else if (osName === "linux") {
-  one("AppImage", (file) => file === `pipecraft-${version}-linux-x64.AppImage`);
+  one("AppImage", (file) => file === `pipecraft-${version}-linux-x86_64.AppImage`);
   has("latest-linux.yml");
 } else if (osName === "mac") {
   one("universal dmg", (file) => file.endsWith(".dmg") && file.includes(version) && file.includes("universal"));
